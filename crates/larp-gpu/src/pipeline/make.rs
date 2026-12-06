@@ -756,6 +756,16 @@ fn parse_startup_wait_disabled(raw: Option<&str>) -> bool {
     })
 }
 
+fn should_skip_cached_startup_wait(enabled: bool, listed_queued: bool, listed_count: u64) -> bool {
+    enabled && listed_queued && listed_count > 0
+}
+
+/// Publishes the final listed count before readers observe the queue as complete.
+fn publish_listed_queue(listed_count: u64, count: &AtomicU64, queued: &AtomicBool) {
+    count.store(listed_count, Ordering::Relaxed);
+    queued.store(true, Ordering::Release);
+}
+
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     let ms = raw?.trim().parse::<u64>().ok()?;
     (ms > 0).then(|| Duration::from_millis(ms))
@@ -1532,8 +1542,16 @@ fn listed() {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
-        if skip_cached_startup_wait() && LISTED_COUNT.load(Ordering::Relaxed) > 0 {
+        publish_listed_queue(
+            LISTED_COUNT.load(Ordering::Relaxed),
+            &LISTED_COUNT,
+            &LISTED_QUEUED,
+        );
+        if should_skip_cached_startup_wait(
+            skip_cached_startup_wait(),
+            LISTED_QUEUED.load(Ordering::Acquire),
+            LISTED_COUNT.load(Ordering::Relaxed),
+        ) {
             HOLD.store(false, Ordering::Relaxed);
             tracing::info!(
                 listed = LISTED_COUNT.load(Ordering::Relaxed),
@@ -1543,8 +1561,16 @@ fn listed() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
-        if skip_cached_startup_wait() && LISTED_COUNT.load(Ordering::Relaxed) > 0 {
+        publish_listed_queue(
+            LISTED_COUNT.load(Ordering::Relaxed),
+            &LISTED_COUNT,
+            &LISTED_QUEUED,
+        );
+        if should_skip_cached_startup_wait(
+            skip_cached_startup_wait(),
+            LISTED_QUEUED.load(Ordering::Acquire),
+            LISTED_COUNT.load(Ordering::Relaxed),
+        ) {
             HOLD.store(false, Ordering::Relaxed);
             tracing::info!(
                 listed = LISTED_COUNT.load(Ordering::Relaxed),
@@ -1628,10 +1654,11 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
-    if skip_cached_startup_wait()
-        && LISTED_QUEUED.load(Ordering::Relaxed)
-        && LISTED_COUNT.load(Ordering::Relaxed) > 0
-    {
+    if should_skip_cached_startup_wait(
+        skip_cached_startup_wait(),
+        LISTED_QUEUED.load(Ordering::Acquire),
+        LISTED_COUNT.load(Ordering::Relaxed),
+    ) {
         tracing::info!(
             queued = WAITING.load(Ordering::Relaxed),
             "pipelines: not holding world start for cached pipelines; they continue in the background"
@@ -1717,7 +1744,7 @@ fn progress() {
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                if hold && LISTED_QUEUED.load(Ordering::Acquire) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
@@ -2674,6 +2701,23 @@ mod tests {
         assert_eq!(flush_limit_s(Some("30")), 30);
         assert_eq!(flush_limit_s(Some("30 ")), 30);
         assert_eq!(flush_limit_s(Some("soon")), PRELOAD_FLUSH_S);
+    }
+
+    #[test]
+    fn startup_skip_requires_a_published_nonempty_list() {
+        assert!(!should_skip_cached_startup_wait(false, true, 1));
+        assert!(!should_skip_cached_startup_wait(true, false, 1));
+        assert!(!should_skip_cached_startup_wait(true, true, 0));
+        assert!(should_skip_cached_startup_wait(true, true, 1));
+    }
+
+    #[test]
+    fn listed_count_is_published_before_queue_completion() {
+        let count = AtomicU64::new(0);
+        let queued = AtomicBool::new(false);
+        publish_listed_queue(42, &count, &queued);
+        assert!(queued.load(Ordering::Acquire));
+        assert_eq!(count.load(Ordering::Relaxed), 42);
     }
 
     #[test]
