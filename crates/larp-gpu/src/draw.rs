@@ -448,9 +448,9 @@ pub(crate) struct State {
     /// at whatever slot with no fill, and its list stands while nothing
     /// wrote into it.
     persistent: crate::host::FastMap<u32, Box<Built>>,
-    /// Recycled [`Built`] allocations for [`State::persistent`], capped so
-    /// idle lists do not retain per-table scratch buffers indefinitely.
-    built_pool: Vec<Box<Built>>,
+    /// Recycled [`Built`] allocations for [`State::persistent`], capped in
+    /// both item count and aggregate retained bytes.
+    built_pool: BuiltPool,
     /// What stands in a list's place while [`State::stand`] has it: a list
     /// is taken out and put back by its pointer, at every bind of a table.
     lent: Option<Box<Built>>,
@@ -829,11 +829,8 @@ impl State {
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
         self.table_slots.iter_mut().flatten().for_each(|s| s.built.reuse());
-        for (_, mut b) in self.persistent.drain() {
-            b.reuse();
-            if self.built_pool.len() < BUILT_POOL_MOST {
-                self.built_pool.push(b);
-            }
+        for (_, b) in self.persistent.drain() {
+            self.built_pool.recycle(b);
         }
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
@@ -1017,19 +1014,74 @@ struct SlotTable {
 }
 
 /// Max capacity kept per vector inside a [`Built`] across list resets.
-const BUILT_KEEP_BYTES: usize = 32 << 10;
+const BUILT_KEEP_BYTES: usize = 4 << 10;
 /// Max recycled [`Built`] boxes kept per idle [`State`].
-const BUILT_POOL_MOST: usize = 32;
+const BUILT_POOL_MOST: usize = 16;
+/// Max aggregate heap bytes retained across all pooled [`Built`] boxes in one [`State`].
+const BUILT_POOL_BUDGET_BYTES: usize = 256 << 10;
+
+fn vec_retained_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
 
 fn reuse_built_vec<T>(v: &mut Vec<T>) {
-    if v.capacity().saturating_mul(std::mem::size_of::<T>()) > BUILT_KEEP_BYTES {
+    if vec_retained_bytes(v) > BUILT_KEEP_BYTES {
         *v = Vec::new();
     } else {
         v.clear();
     }
 }
 
+#[derive(Default)]
+struct BuiltPool {
+    items: Vec<Box<Built>>,
+    bytes: usize,
+}
+
+impl BuiltPool {
+    fn recycle(&mut self, mut b: Box<Built>) {
+        b.reuse();
+        let bytes = b.retained_bytes();
+        if self.items.len() < BUILT_POOL_MOST && self.bytes.saturating_add(bytes) <= BUILT_POOL_BUDGET_BYTES {
+            self.bytes += bytes;
+            self.items.push(b);
+        }
+    }
+
+    fn take(&mut self) -> Box<Built> {
+        match self.items.pop() {
+            Some(b) => {
+                self.bytes = self.bytes.saturating_sub(b.retained_bytes());
+                b
+            }
+            None => Box::default(),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 impl Built {
+    fn retained_bytes(&self) -> usize {
+        vec_retained_bytes(&self.entries)
+            + vec_retained_bytes(&self.owing)
+            + vec_retained_bytes(&self.at)
+            + vec_retained_bytes(&self.words)
+            + vec_retained_bytes(&self.bytes)
+            + vec_retained_bytes(&self.records)
+            + vec_retained_bytes(&self.before)
+            + vec_retained_bytes(&self.before_bytes)
+            + vec_retained_bytes(&self.found)
+    }
+
     /// Empties the built list and drops oversized per-vector capacities so
     /// idle command lists do not retain megabytes of descriptor-table scratch.
     fn reuse(&mut self) {
@@ -1697,14 +1749,9 @@ struct Picks {
     /// The slots of each watched range.
     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
     /// Per host copy that slots' views read (by the copy's address): what
-    /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
-    /// refreshes each copy over the span its views cover, and working the
-    /// spans out from every slot at every pass was most of the pass (some
-    /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
-    spans: crate::host::FastMap<usize, Span>,
-    /// Cached flattened `(shadow, from, to)` spans rebuilt only when `take`/`put` mutates `spans`.
-    spans_flat: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
-    spans_dirty: bool,
+    /// they read of it ([`Span`]), with a cached flattened slice rebuilt only
+    /// when `take`/`put` mutates `spans`.
+    spans: SpanSet<crate::shadow::Shadow>,
     /// The slots whose view reads a copy.
     views: u32,
 }
@@ -1712,10 +1759,76 @@ struct Picks {
 /// The views of [`Picks`]' slots that read one host copy: where they begin
 /// and end in title memory, each with the number of views there. The span
 /// they cover is from the lowest beginning to the highest end.
-struct Span {
-    shadow: std::sync::Arc<crate::shadow::Shadow>,
+struct Span<T> {
+    shadow: std::sync::Arc<T>,
     from: std::collections::BTreeMap<u64, u32>,
     to: std::collections::BTreeMap<u64, u32>,
+}
+
+struct SpanSet<T> {
+    spans: crate::host::FastMap<usize, Span<T>>,
+    flat: Vec<(std::sync::Arc<T>, u64, u64)>,
+    dirty: bool,
+}
+
+impl<T> Default for SpanSet<T> {
+    fn default() -> Self {
+        Self { spans: Default::default(), flat: Vec::new(), dirty: false }
+    }
+}
+
+impl<T> SpanSet<T> {
+    fn add(&mut self, shadow: &std::sync::Arc<T>, from: u64, to: u64) {
+        let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
+            shadow: shadow.clone(),
+            from: Default::default(),
+            to: Default::default(),
+        });
+        *span.from.entry(from).or_default() += 1;
+        *span.to.entry(to).or_default() += 1;
+        self.dirty = true;
+    }
+
+    fn remove(&mut self, shadow: &std::sync::Arc<T>, from: u64, to: u64) -> bool {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let Some(span) = self.spans.get_mut(&key) else {
+            return false;
+        };
+        for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
+            if let Some(n) = ends.get_mut(&at) {
+                *n -= 1;
+                if *n == 0 {
+                    ends.remove(&at);
+                }
+            }
+        }
+        if span.from.is_empty() {
+            self.spans.remove(&key);
+            // Drop any cached `Arc<T>` immediately so removed shadows are not
+            // retained until the next pass.
+            self.flat.clear();
+        }
+        self.dirty = true;
+        true
+    }
+
+    fn sync_flat(&mut self) -> &[(std::sync::Arc<T>, u64, u64)] {
+        if self.dirty {
+            self.flat.clear();
+            self.flat.extend(
+                self.spans
+                    .values()
+                    .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?))),
+            );
+            self.dirty = false;
+        }
+        &self.flat
+    }
+
+    #[cfg(test)]
+    fn is_dirty(&self) -> bool {
+        self.dirty
+    }
 }
 
 impl Picks {
@@ -1724,23 +1837,10 @@ impl Picks {
         if let Some(entry) = was.entry {
             self.by_entry.remove(&(entry, slot));
         }
-        if let Some((shadow, from, to)) = &was.copy {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            if let Some(span) = self.spans.get_mut(&key) {
-                for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
-                    if let Some(n) = ends.get_mut(at) {
-                        *n -= 1;
-                        if *n == 0 {
-                            ends.remove(at);
-                        }
-                    }
-                }
-                if span.from.is_empty() {
-                    self.spans.remove(&key);
-                }
-                self.views -= 1;
-                self.spans_dirty = true;
-            }
+        if let Some((shadow, from, to)) = &was.copy
+            && self.spans.remove(shadow, *from, *to)
+        {
+            self.views -= 1;
         }
         if let Some(at) = self.by_watch.get_mut(&was.watch) {
             at.remove(&slot);
@@ -1756,15 +1856,8 @@ impl Picks {
             self.by_entry.insert((entry, slot));
         }
         if let Some((shadow, from, to)) = &picked.copy {
-            let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
-                shadow: shadow.clone(),
-                from: Default::default(),
-                to: Default::default(),
-            });
-            *span.from.entry(*from).or_default() += 1;
-            *span.to.entry(*to).or_default() += 1;
+            self.spans.add(shadow, *from, *to);
             self.views += 1;
-            self.spans_dirty = true;
         }
         self.by_watch.entry(picked.watch).or_default().insert(slot);
         self.slots.insert(slot, picked);
@@ -2182,11 +2275,8 @@ impl State {
         root_uav_slots.reuse();
         // (Kept with bounded vectors' room: a list reset forgets them.)
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
-        for (_, mut b) in persistent.drain() {
-            b.reuse();
-            if built_pool.len() < BUILT_POOL_MOST {
-                built_pool.push(b);
-            }
+        for (_, b) in persistent.drain() {
+            built_pool.recycle(b);
         }
         persistent.reuse();
         if let Some(b) = lent.as_mut() {
@@ -3743,18 +3833,9 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        if picks.spans_dirty {
-            picks.spans_flat.clear();
-            picks.spans_flat.extend(
-                picks
-                    .spans
-                    .values()
-                    .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?))),
-            );
-            picks.spans_dirty = false;
-        }
-        let spans_len = picks.spans_flat.len();
-        let bytes: u64 = picks.spans_flat.iter().map(|s| s.2 - s.1).sum();
+        let flat = picks.spans.sync_flat();
+        let spans_len = flat.len();
+        let bytes: u64 = flat.iter().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in one run, before they were
@@ -3767,7 +3848,7 @@ impl State {
         let whole = whole_guard.get_or_insert_with(Default::default);
         let mut held_fallback = false;
         list.defer_refresh_batch(|batch| {
-            for (shadow, from, to) in &picks.spans_flat {
+            for (shadow, from, to) in flat {
                 if shadow.unwatched() {
                     // By the copy's number: a copy made where one let go was
                     // (`shadow::let_go_idle`) has never been refreshed.
@@ -3795,7 +3876,7 @@ impl State {
         });
         drop(whole_guard);
         if held_fallback {
-            for (shadow, from, to) in &picks.spans_flat {
+            for (shadow, from, to) in flat {
                 if shadow.only_held() && (cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded()) {
                     shadow.owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
                 }
@@ -5763,7 +5844,7 @@ impl State {
             At::Slot(slot) => &mut self.table_slots[usize::from(compute)][usize::from(slot)].built,
             At::Persistent(i) => {
                 let pool = &mut self.built_pool;
-                self.persistent.entry(i).or_insert_with(|| pool.pop().unwrap_or_default())
+                self.persistent.entry(i).or_insert_with(|| pool.take())
             }
         }
     }
@@ -7578,7 +7659,11 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 
 #[cfg(test)]
 mod lasts_tests {
-    use super::{Built, Counts, LASTS_SHIFT, Lasts, OWED};
+    use super::{
+        BUILT_KEEP_BYTES, BUILT_POOL_BUDGET_BYTES, BUILT_POOL_MOST, Built, BuiltPool, Counts, LASTS_SHIFT, Lasts, OWED,
+        SpanSet,
+    };
+    use std::sync::Arc;
 
     #[test]
     fn lasts_and_dirty_mask_separate_buffers_textures_and_openings() {
@@ -7603,5 +7688,79 @@ mod lasts_tests {
         assert_eq!(built.lasts_mask & base.dirty_mask(tex_only), 0);
         assert_ne!(built.lasts_mask & base.dirty_mask(buf_changed), 0);
         assert_eq!(Lasts::of((Lasts::Textures as u32) << LASTS_SHIFT), Lasts::Textures);
+    }
+
+    #[test]
+    fn built_pool_enforces_aggregate_budget() {
+        let mut oversized = Box::new(Built::default());
+        oversized.records.reserve(BUILT_KEEP_BYTES / std::mem::size_of::<[u64; 4]>() + 8);
+        oversized.words.reserve(BUILT_KEEP_BYTES / std::mem::size_of::<u32>() + 8);
+        oversized.reuse();
+        assert!(oversized.retained_bytes() <= 9 * BUILT_KEEP_BYTES);
+
+        let mut pool = BuiltPool::default();
+        for _ in 0..64 {
+            let mut b = Box::new(Built::default());
+            b.entries.reserve(1024);
+            b.words.reserve(1024);
+            b.records.reserve(128);
+            b.before.reserve(1024);
+            b.owing.reserve(512);
+            b.at.reserve(2048);
+            b.found.reserve(512);
+            b.bytes.reserve(512);
+            b.before_bytes.reserve(512);
+            pool.recycle(b);
+        }
+
+        assert!(pool.len() <= BUILT_POOL_MOST);
+        assert!(pool.bytes() <= BUILT_POOL_BUDGET_BYTES);
+        let actual: usize = pool.items.iter().map(|b| b.retained_bytes()).sum();
+        assert_eq!(pool.bytes(), actual);
+
+        while pool.len() > 0 {
+            let _ = pool.take();
+        }
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.bytes(), 0);
+    }
+
+    #[test]
+    fn span_set_invalidates_and_drops_removed_arc_immediately() {
+        let a = Arc::new(1u64);
+        let b = Arc::new(2u64);
+        let mut set = SpanSet::default();
+
+        set.add(&a, 100, 200);
+        assert!(set.is_dirty());
+        assert_eq!(set.sync_flat(), &[(Arc::clone(&a), 100, 200)]);
+        assert!(!set.is_dirty());
+
+        set.add(&a, 50, 300);
+        assert!(set.is_dirty());
+        assert_eq!(set.sync_flat(), &[(Arc::clone(&a), 50, 300)]);
+        assert!(!set.is_dirty());
+
+        set.add(&b, 0, 64);
+        assert!(set.is_dirty());
+        let flat = set.sync_flat();
+        assert_eq!(flat.len(), 2);
+        assert!(flat.iter().any(|(s, f, t)| Arc::ptr_eq(s, &a) && *f == 50 && *t == 300));
+        assert!(flat.iter().any(|(s, f, t)| Arc::ptr_eq(s, &b) && *f == 0 && *t == 64));
+
+        assert!(set.remove(&a, 50, 300));
+        assert!(set.is_dirty());
+        let flat = set.sync_flat();
+        assert_eq!(flat.len(), 2);
+        assert!(flat.iter().any(|(s, f, t)| Arc::ptr_eq(s, &a) && *f == 100 && *t == 200));
+
+        assert!(set.remove(&a, 100, 200));
+        assert!(set.is_dirty());
+        assert_eq!(Arc::strong_count(&a), 1);
+
+        let flat = set.sync_flat();
+        assert_eq!(flat.len(), 1);
+        assert!(Arc::ptr_eq(&flat[0].0, &b));
+        assert_eq!((flat[0].1, flat[0].2), (0, 64));
     }
 }
