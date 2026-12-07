@@ -603,6 +603,10 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
 
 /// Places of a thread's [`SHAPE_NUMBERS`].
 const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
+/// A refused shape cannot become numberable later: shape storage and its
+/// dictionaries are append-only.
+const SHAPE_REFUSED: u32 = u32::MAX;
+const _: () = assert!(SHAPES < SHAPE_REFUSED as usize);
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -627,6 +631,31 @@ thread_local! {
     static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// A cached shape number, or a cached refusal when the bounded shape table
+/// cannot represent the shape. `None` means this thread has not cached it.
+fn cached_shape_number(
+    kept: &[Option<(Shape, u32)>],
+    at: usize,
+    shape: &Shape,
+) -> Option<Option<u32>> {
+    match kept.get(at) {
+        Some(Some((stored, number))) if *stored == *shape => {
+            Some((*number != SHAPE_REFUSED).then_some(*number))
+        }
+        _ => None,
+    }
+}
+
+/// Remember a positive or negative shape-number lookup in the thread-local cache.
+fn remember_shape_number(shape: Shape, at: usize, number: u32) {
+    SHAPE_NUMBERS.with_borrow_mut(|kept| {
+        if kept.is_empty() {
+            kept.resize(SHAPE_NUMBERS_KEPT, None);
+        }
+        kept[at] = Some((shape, number));
+    });
+}
+
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
 /// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
 /// only for a shape that has none yet.
@@ -635,14 +664,14 @@ fn shape_number(shape: Shape) -> Option<u32> {
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = shape_hash(&shape);
     let at = h as usize % SHAPE_NUMBERS_KEPT;
-    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((s, n))) if *s == shape => Some(*n),
-        _ => None,
-    });
-    if known.is_some() {
-        #[cfg(feature = "diagnostics")]
-        had(0);
-        return known;
+    match SHAPE_NUMBERS.with_borrow(|kept| cached_shape_number(kept, at, &shape)) {
+        Some(Some(number)) => {
+            #[cfg(feature = "diagnostics")]
+            had(0);
+            return Some(number);
+        }
+        Some(None) => return None,
+        None => {}
     }
     let n = match shape_indexed(&shape, h) {
         Ok(n) => {
@@ -653,15 +682,20 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            match VIEWS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .shape(shape, h)
+            {
+                Some(n) => n,
+                None => {
+                    remember_shape_number(shape, at, SHAPE_REFUSED);
+                    return None;
+                }
+            }
         }
     };
-    SHAPE_NUMBERS.with_borrow_mut(|kept| {
-        if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_KEPT, None);
-        }
-        kept[at] = Some((shape, n));
-    });
+    remember_shape_number(shape, at, n);
     Some(n)
 }
 
@@ -1888,6 +1922,41 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod negative_shape_cache_tests {
+    use super::{SHAPE_NUMBERS_KEPT, SHAPE_REFUSED, Shape, cached_shape_number};
+
+    #[test]
+    fn negative_entries_are_distinct_from_misses_and_valid_numbers() {
+        let shape: Shape = (true, [0; 14], [0; 14]);
+        let mut kept = vec![None; SHAPE_NUMBERS_KEPT];
+        let at = 7;
+
+        assert_eq!(cached_shape_number(&kept, at, &shape), None);
+
+        kept[at] = Some((shape, SHAPE_REFUSED));
+        assert_eq!(cached_shape_number(&kept, at, &shape), Some(None));
+
+        let mut other = shape;
+        other.1[0] = 1;
+        assert_eq!(cached_shape_number(&kept, at, &other), None);
+
+        kept[at] = Some((shape, 42));
+        assert_eq!(cached_shape_number(&kept, at, &shape), Some(Some(42)));
+    }
+
+    #[test]
+    fn remembered_refusal_is_reused_on_this_thread() {
+        let shape: Shape = (true, [0; 14], [0; 14]);
+        let at = 7;
+
+        super::remember_shape_number(shape, at, SHAPE_REFUSED);
+        let known = super::SHAPE_NUMBERS
+            .with_borrow(|kept| cached_shape_number(kept, at, &shape));
+        assert_eq!(known, Some(None));
+    }
+}
 
 #[cfg(test)]
 mod tests {
