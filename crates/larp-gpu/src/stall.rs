@@ -102,16 +102,22 @@ static SLOT: [Slot; SLOTS] = [const {
     }
 }; SLOTS];
 
+/// A 64-byte cache-line-aligned atomic counter so read-mostly statics
+/// (like [`COARSE`]) never share a cache line with frequently mutated ones
+/// (like [`TAKER`]).
+#[repr(align(64))]
+struct AlignedU64(AtomicU64);
+
 /// The process's clock in milliseconds ([`now_ms`]) as the thread that
 /// watches for stalls last read it (every 100 ms): what a note stores,
 /// with no clock read of its own. One run: 8,346 notes and 26,239 locks
 /// taken a frame, each with a read of the clock.
-static COARSE: AtomicU64 = AtomicU64::new(0);
+static COARSE: AlignedU64 = AlignedU64(AtomicU64::new(0));
 
 /// [`COARSE`], or the clock itself while nothing keeps it (the watching
 /// thread not started, or `LARP_STALL_S=0`).
 fn coarse() -> u64 {
-    match COARSE.load(Relaxed) {
+    match COARSE.0.load(Relaxed) {
         0 => now_ms(),
         at => at,
     }
@@ -121,6 +127,8 @@ static TAKEN: AtomicU32 = AtomicU32::new(0);
 thread_local! {
     /// This thread's slot (`u32::MAX`: none yet; `SLOTS`: none left).
     static MINE: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+    /// Cached OS thread id (0: not queried yet; Windows TIDs are non-zero).
+    static TID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn now_ms() -> u64 {
@@ -128,9 +136,22 @@ fn now_ms() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-fn thread_id() -> u32 {
+fn os_thread_id() -> u32 {
     // SAFETY: a plain query.
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+fn thread_id() -> u32 {
+    TID.try_with(|cell| {
+        let tid = cell.get();
+        if tid != 0 {
+            return tid;
+        }
+        let tid = os_thread_id();
+        cell.set(tid);
+        tid
+    })
+    .unwrap_or_else(|_| os_thread_id())
 }
 
 fn slot() -> Option<&'static Slot> {
@@ -149,7 +170,7 @@ fn slot() -> Option<&'static Slot> {
 
 /// What [`doing`] returns: puts the slot back as it was when dropped.
 pub(crate) struct Noted {
-    before: Option<(u32, u64, u64)>,
+    before: Option<(&'static Slot, u32, u64, u64)>,
     /// The profiler's zone of it (`larp_tracy`).
     #[allow(dead_code)]
     zone: larp_tracy::Zone,
@@ -179,7 +200,7 @@ fn zone(what: Doing) -> larp_tracy::Zone {
 
 impl Drop for Noted {
     fn drop(&mut self) {
-        if let (Some((what, arg, since)), Some(s)) = (self.before, slot()) {
+        if let Some((s, what, arg, since)) = self.before {
             s.what.store(what, Relaxed);
             s.arg.store(arg, Relaxed);
             s.since.store(since, Relaxed);
@@ -197,7 +218,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     };
     #[cfg(feature = "diagnostics")]
     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
-    let before = (s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
+    let before = (s, s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
     s.arg.store(arg, Relaxed);
     s.since.store(coarse(), Relaxed);
     s.what.store(what as u32, Relaxed);
@@ -216,9 +237,29 @@ pub(crate) fn notes() -> [u64; 2] {
     })
 }
 
+/// Last lock taker record on its own 64-byte cache line so concurrent
+/// updates to the guards' lock (`TAKER[0]`) and the journal's lock
+/// (`TAKER[1]`) never false-share a cache line.
+#[repr(align(64))]
+pub(crate) struct Taker {
+    thread: AtomicU64,
+    at: AtomicU64,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<Taker>() == 64);
+    assert!(std::mem::align_of::<Taker>() == 64);
+    assert!(std::mem::align_of::<AlignedU64>() == 64);
+};
+
 /// The thread that last took a lock of [`crate::watch`] (0 the guards', 1
 /// the journal's), and when ([`COARSE`]).
-pub(crate) static TAKER: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+pub(crate) static TAKER: [Taker; 2] = [const {
+    Taker {
+        thread: AtomicU64::new(0),
+        at: AtomicU64::new(0),
+    }
+}; 2];
 
 /// This thread took lock `which` of [`TAKER`]. Stored only where it
 /// changes: a thread that takes the lock again and again within the same
@@ -229,11 +270,12 @@ pub(crate) fn took(which: usize) {
         s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
     }
     let (thread, at) = (u64::from(thread_id()), coarse());
-    if TAKER[which][0].load(Relaxed) != thread {
-        TAKER[which][0].store(thread, Relaxed);
+    let taker = &TAKER[which];
+    if taker.thread.load(Relaxed) != thread {
+        taker.thread.store(thread, Relaxed);
     }
-    if TAKER[which][1].load(Relaxed) != at {
-        TAKER[which][1].store(at, Relaxed);
+    if taker.at.load(Relaxed) != at {
+        taker.at.store(at, Relaxed);
     }
 }
 
@@ -253,7 +295,7 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_stall_s;
+    use super::*;
 
     #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
@@ -264,6 +306,137 @@ mod tests {
         assert_eq!(parse_stall_s(Some("soon")), 20);
         assert_eq!(parse_stall_s(Some("-1")), 20);
     }
+
+    #[test]
+    fn taker_slots_and_coarse_occupy_distinct_cache_lines() {
+        let t0 = std::ptr::from_ref(&TAKER[0]) as usize;
+        let t1 = std::ptr::from_ref(&TAKER[1]) as usize;
+        let c = std::ptr::from_ref(&COARSE) as usize;
+        assert_eq!(t0 % 64, 0);
+        assert_eq!(t1 % 64, 0);
+        assert_eq!(c % 64, 0);
+        assert_eq!(t1 - t0, 64);
+        assert_ne!(c / 64, t0 / 64);
+        assert_ne!(c / 64, t1 / 64);
+    }
+
+    #[test]
+    fn cached_thread_id_matches_os_across_threads() {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let expected = os_thread_id();
+                    assert_ne!(expected, 0);
+                    assert_eq!(thread_id(), expected);
+                    assert_eq!(thread_id(), expected);
+                    expected
+                })
+            })
+            .collect();
+        let mut tids = Vec::new();
+        for h in handles {
+            tids.push(h.join().unwrap());
+        }
+        tids.sort_unstable();
+        tids.dedup();
+        assert_eq!(tids.len(), 4);
+    }
+
+    #[test]
+    fn doing_restores_nested_slot_state_and_took_records_tid() {
+        let outer = doing(Doing::CardWait, 0x1111);
+        let s = slot().expect("test thread gets a stall slot");
+        assert_eq!(Doing::from(s.what.load(Relaxed)), Doing::CardWait);
+        assert_eq!(s.arg.load(Relaxed), 0x1111);
+        {
+            let _inner = doing(Doing::PipelineWait, 0x2222);
+            assert_eq!(Doing::from(s.what.load(Relaxed)), Doing::PipelineWait);
+            assert_eq!(s.arg.load(Relaxed), 0x2222);
+        }
+        assert_eq!(Doing::from(s.what.load(Relaxed)), Doing::CardWait);
+        assert_eq!(s.arg.load(Relaxed), 0x1111);
+        drop(outer);
+        assert_eq!(Doing::from(s.what.load(Relaxed)), Doing::Nothing);
+
+        took(0);
+        assert_eq!(TAKER[0].thread.load(Relaxed), u64::from(thread_id()));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_taker_false_sharing_and_tid() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Instant;
+
+        const ITERS: usize = 5_000_000;
+        COARSE.0.store(12345, Relaxed);
+
+        // Old layout: two takers in the same 64-byte cache line + OS GetCurrentThreadId each call.
+        let packed = Arc::new([[AtomicU64::new(0), AtomicU64::new(0)], [AtomicU64::new(0), AtomicU64::new(0)]]);
+        let b = Arc::new(Barrier::new(4));
+        let t0 = Instant::now();
+        let hs: Vec<_> = (0..4)
+            .map(|tid| {
+                let p = packed.clone();
+                let b = b.clone();
+                let which = tid % 2;
+                std::thread::spawn(move || {
+                    b.wait();
+                    for i in 0..ITERS {
+                        let t = u64::from(os_thread_id()) ^ ((i & 1) as u64);
+                        let at = coarse();
+                        if p[which][0].load(Relaxed) != t {
+                            p[which][0].store(t, Relaxed);
+                        }
+                        if p[which][1].load(Relaxed) != at {
+                            p[which][1].store(at, Relaxed);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // New layout: cache-line-aligned Taker + TLS-cached thread_id.
+        let padded = Arc::new([
+            Taker { thread: AtomicU64::new(0), at: AtomicU64::new(0) },
+            Taker { thread: AtomicU64::new(0), at: AtomicU64::new(0) },
+        ]);
+        let b = Arc::new(Barrier::new(4));
+        let t0 = Instant::now();
+        let hs: Vec<_> = (0..4)
+            .map(|tid| {
+                let p = padded.clone();
+                let b = b.clone();
+                let which = tid % 2;
+                std::thread::spawn(move || {
+                    b.wait();
+                    for i in 0..ITERS {
+                        let t = u64::from(thread_id()) ^ ((i & 1) as u64);
+                        let at = coarse();
+                        if p[which].thread.load(Relaxed) != t {
+                            p[which].thread.store(t, Relaxed);
+                        }
+                        if p[which].at.load(Relaxed) != at {
+                            p[which].at.store(at, Relaxed);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let new_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "stall::took (4t x {ITERS}, 2 locks): packed+Win32 {old_ms:.2} ms -> padded+TLS {new_ms:.2} ms ({:.2}x)",
+            old_ms / new_ms.max(0.001)
+        );
+    }
 }
 
 /// Starts the thread that watches for stalls, once.
@@ -273,7 +446,7 @@ pub(crate) fn start() {
         return;
     }
     ONCE.call_once(|| {
-        COARSE.store(now_ms(), Relaxed);
+        COARSE.0.store(now_ms(), Relaxed);
         let _ = std::thread::Builder::new().name("larp-stall".into()).spawn(|| {
             let mut frame = crate::frame::current();
             let mut since = std::time::Instant::now();
@@ -282,7 +455,7 @@ pub(crate) fn start() {
             let mut said = 0;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                COARSE.store(now_ms(), Relaxed);
+                COARSE.0.store(now_ms(), Relaxed);
                 crate::host::tick();
                 let now = crate::frame::current();
                 if now != frame {
@@ -385,7 +558,7 @@ pub(crate) fn say(why: &str) {
     let queues = crate::queue::held_report();
     let locks = crate::watch::locks_state();
     let taker = |w: usize| {
-        let (t, at) = (TAKER[w][0].load(Relaxed), TAKER[w][1].load(Relaxed));
+        let (t, at) = (TAKER[w].thread.load(Relaxed), TAKER[w].at.load(Relaxed));
         format!("last taken by thread {t} \"{}\" {} ms ago", name_of(t as u32), now.saturating_sub(at))
     };
     let head = format!(
