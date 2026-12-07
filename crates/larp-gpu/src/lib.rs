@@ -125,6 +125,7 @@ mod titleviews;
 pub mod planes;
 mod stall;
 pub mod streamed;
+mod tile_spans;
 pub mod tablefill;
 mod vmcalls;
 mod watch;

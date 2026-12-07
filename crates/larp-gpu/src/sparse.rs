@@ -531,24 +531,65 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
 }
 
-/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
+/// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer), with
+/// its contiguous spans joined into one region and one range each (`crate::tile_spans`;
+/// `LARP_TILE_SPAN_MERGE=0` sends one region a chunk, as before).
 fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
     ops.sort_by_key(key);
+    let join = crate::tile_spans::on();
     for group in ops.chunk_by(|a, b| key(a) == key(b)) {
-        let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
-            group.iter().map(|o| D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
-        let sizes: Vec<D3D12_TILE_REGION_SIZE> =
-            group.iter().map(|o| D3D12_TILE_REGION_SIZE { NumTiles: o.tiles, UseBox: false.into(), ..Default::default() }).collect();
-        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = group
+        let items: Vec<crate::tile_spans::Item> = group
             .iter()
-            .map(|o| if o.heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL })
+            .map(|o| crate::tile_spans::Item {
+                key: key(o),
+                tile: o.tile,
+                tiles: o.tiles,
+                offset: o.heap.as_ref().map_or(0, |h| h.1),
+                null: o.heap.is_none(),
+            })
             .collect();
-        let offsets: Vec<u32> = group.iter().map(|o| o.heap.as_ref().map_or(0, |h| h.1)).collect();
-        let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
-        let n = group.len() as u32;
+        #[cfg(feature = "diagnostics")]
+        if crate::tile_spans::overlaps(&items) {
+            // Not a shape a call may send: one heap's tiles bound twice, or one buffer's
+            // tiles covered twice. Said once; the call goes as it is and the driver says it.
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(
+                    pieces = group.len(),
+                    "sparse: a tile-mapping batch covers overlapping tiles (said once)"
+                );
+            }
+        }
+        // The spans to send: joined runs where the pieces are contiguous, one piece otherwise.
+        let spans: Vec<(usize, usize)> = if join {
+            crate::tile_spans::runs(&items, crate::tile_spans::LIMIT)
+        } else {
+            (0..group.len()).map(|i| (i, 1)).collect()
+        };
+        let mut coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> = Vec::with_capacity(spans.len());
+        let mut sizes: Vec<D3D12_TILE_REGION_SIZE> = Vec::with_capacity(spans.len());
+        let mut flags: Vec<D3D12_TILE_RANGE_FLAGS> = Vec::with_capacity(spans.len());
+        let mut offsets: Vec<u32> = Vec::with_capacity(spans.len());
+        let mut counts: Vec<u32> = Vec::with_capacity(spans.len());
+        for (start, len) in &spans {
+            let head = &group[*start];
+            // A joined run is one region of `tiles` contiguous tiles of the buffer, mapped
+            // from `tiles` contiguous tiles of the heap: the same bytes, one entry each.
+            let tiles: u32 = group[*start..*start + *len].iter().map(|o| o.tiles).sum();
+            coords.push(D3D12_TILED_RESOURCE_COORDINATE { X: head.tile, Y: 0, Z: 0, Subresource: 0 });
+            sizes.push(D3D12_TILE_REGION_SIZE { NumTiles: tiles, UseBox: false.into(), ..Default::default() });
+            flags.push(if head.heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL });
+            offsets.push(head.heap.as_ref().map_or(0, |h| h.1));
+            counts.push(tiles);
+            if *len > 1 {
+                crate::tile_spans::note(*len);
+            }
+        }
+        let n = spans.len() as u32;
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
-        // in the buffer and the heap ranges in the heap (pieces of it).
+        // in the buffer and the heap ranges in the heap (pieces of it). Each span is contiguous,
+        // so no region covers tiles another covers and no range binds a heap's tiles twice.
         unsafe {
             queue.UpdateTileMappings(
                 &group[0].resource,
