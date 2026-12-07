@@ -735,14 +735,10 @@ fn quad_variant_waits() -> bool {
 fn skip_cached_startup_wait() -> bool {
     static SKIP: OnceLock<bool> = OnceLock::new();
     *SKIP.get_or_init(|| {
-        // A preload run needs HOLD until the queue drains: progress() saves,
-        // flushes and exits from behind it (preload_done).
-        if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
-            return false;
-        }
-        let skip = std::env::var("LARP_PIPELINE_STARTUP_WAIT")
-            .ok()
-            .is_some_and(|value| parse_startup_wait_disabled(Some(&value)));
+        let skip = startup_wait_skip_asked(
+            std::env::var("LARP_PRELOAD").ok().as_deref(),
+            std::env::var("LARP_PIPELINE_STARTUP_WAIT").ok().as_deref(),
+        );
         if skip {
             tracing::info!(
                 "pipelines: cached startup wait is disabled (LARP_PIPELINE_STARTUP_WAIT=0)"
@@ -750,6 +746,14 @@ fn skip_cached_startup_wait() -> bool {
         }
         skip
     })
+}
+
+/// Whether `LARP_PIPELINE_STARTUP_WAIT` (`wait`) turns the cached startup
+/// wait off, given `LARP_PRELOAD` (`preload`). A preload run needs HOLD until
+/// the queue drains: progress() saves, flushes and exits from behind it
+/// (preload_done), so it keeps the wait whatever `wait` says.
+fn startup_wait_skip_asked(preload: Option<&str>, wait: Option<&str>) -> bool {
+    !preload_asked(preload) && parse_startup_wait_disabled(wait)
 }
 
 fn parse_startup_wait_disabled(raw: Option<&str>) -> bool {
@@ -2723,6 +2727,19 @@ mod tests {
         publish_listed_queue(42, &count, &queued);
         assert!(queued.load(Ordering::Acquire));
         assert_eq!(count.load(Ordering::Relaxed), 42);
+    }
+
+    #[test]
+    fn a_preload_run_keeps_the_startup_wait() {
+        // The cases christopear checked on #2056 one process at a time.
+        assert!(startup_wait_skip_asked(None, Some("0")));
+        assert!(startup_wait_skip_asked(Some("0"), Some("0")));
+        assert!(startup_wait_skip_asked(Some("false"), Some("0")));
+        assert!(!startup_wait_skip_asked(Some("1"), Some("0")));
+        assert!(!startup_wait_skip_asked(Some(" YES "), Some("0")));
+        assert!(!startup_wait_skip_asked(Some("on"), Some("off")));
+        assert!(!startup_wait_skip_asked(None, None));
+        assert!(!startup_wait_skip_asked(None, Some("1")));
     }
 
     #[test]
