@@ -752,6 +752,65 @@ fn quad_variant_waits() -> bool {
     })
 }
 
+/// Whether a previous-run cache may finish warming after the title starts.
+/// The cold first run keeps its existing full-wait behavior.
+fn skip_cached_startup_wait() -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    *SKIP.get_or_init(|| {
+        let skip = startup_wait_skip_asked(
+            std::env::var("LARP_PRELOAD").ok().as_deref(),
+            std::env::var("LARP_PIPELINE_STARTUP_WAIT").ok().as_deref(),
+        );
+        if skip {
+            tracing::info!(
+                "pipelines: cached startup wait is disabled (LARP_PIPELINE_STARTUP_WAIT=0)"
+            );
+        }
+        skip
+    })
+}
+
+/// Whether `LARP_PIPELINE_STARTUP_WAIT` (`wait`) turns the cached startup
+/// wait off, given `LARP_PRELOAD` (`preload`). A preload run needs HOLD until
+/// the queue drains: progress() saves, flushes and exits from behind it
+/// (preload_done), so it keeps the wait whatever `wait` says.
+fn startup_wait_skip_asked(preload: Option<&str>, wait: Option<&str>) -> bool {
+    !preload_asked(preload) && parse_startup_wait_disabled(wait)
+}
+
+fn parse_startup_wait_disabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// Whether the startup wait is skipped: asked for (`enabled`), the list is
+/// queued, it named pipelines, and nearly all of them (`warm`, those whose
+/// blob the warm manifest names) only load. With a cold tail the title
+/// would compile the rest on its own threads after Start, minutes in one
+/// measured run (36.6k of 88.5k without a blob), so it is held as usual.
+fn should_skip_cached_startup_wait(enabled: bool, listed_queued: bool, listed_count: u64, warm: u64) -> bool {
+    enabled && listed_queued && listed_count > 0 && mostly_warm(listed_count, warm)
+}
+
+/// At most this share (per mille) of the listed pipelines may lack a blob
+/// for [`should_skip_cached_startup_wait`].
+const COLD_PER_MILLE: u64 = 10;
+
+fn mostly_warm(listed_count: u64, warm: u64) -> bool {
+    let cold = listed_count.saturating_sub(warm);
+    u128::from(cold) * 1000 <= u128::from(listed_count) * u128::from(COLD_PER_MILLE)
+}
+
+/// Publishes the final listed count before readers observe the queue as complete.
+fn publish_listed_queue(listed_count: u64, count: &AtomicU64, queued: &AtomicBool) {
+    count.store(listed_count, Ordering::Relaxed);
+    queued.store(true, Ordering::Release);
+}
+
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     let ms = raw?.trim().parse::<u64>().ok()?;
     (ms > 0).then(|| Duration::from_millis(ms))
@@ -1473,6 +1532,8 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
+        LISTED_COUNT.store(0, Ordering::Relaxed);
+        LISTED_WARM.store(0, Ordering::Relaxed);
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
@@ -1485,6 +1546,10 @@ fn listed() {
             let p = shared(pending);
             queue(&p);
             queued += 1;
+            LISTED_COUNT.fetch_add(1, Ordering::Relaxed);
+            if super::manifest::expected(p.key()).is_some() {
+                LISTED_WARM.fetch_add(1, Ordering::Relaxed);
+            }
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
             // quad sample mask (the title's dithered fade-in), not only those
             // an earlier run's draw asked a variant of. An unseen variant is
@@ -1533,7 +1598,25 @@ fn listed() {
             peak_working_mib = peak_working >> 20,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        publish_listed_queue(
+            LISTED_COUNT.load(Ordering::Relaxed),
+            &LISTED_COUNT,
+            &LISTED_QUEUED,
+        );
+        let (listed, warm) = (LISTED_COUNT.load(Ordering::Relaxed), LISTED_WARM.load(Ordering::Relaxed));
+        if skip_cached_startup_wait() {
+            if should_skip_cached_startup_wait(true, LISTED_QUEUED.load(Ordering::Acquire), listed, warm) {
+                note_hold_ended();
+                HOLD.store(false, Ordering::Relaxed);
+                tracing::info!(listed, warm, "pipelines: cached pipelines continue warming in the background");
+            } else {
+                tracing::info!(
+                    listed,
+                    warm,
+                    "pipelines: LARP_PIPELINE_STARTUP_WAIT=0 not applied, fewer than 99% of the listed pipelines have a blob the warm manifest names; held as usual"
+                );
+            }
+        }
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
@@ -1572,6 +1655,13 @@ static QUAD_AT_CREATION: AtomicU64 = AtomicU64::new(0);
 
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// How many pipelines the previous-run list named (zero on a cold first run).
+static LISTED_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Of [`LISTED_COUNT`], those whose blob the warm manifest names (zero
+/// without a manifest: `LARP_WARM_MANIFEST=0`, `LARP_PIPELINE_BLOBS=0`).
+static LISTED_WARM: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
@@ -1614,18 +1704,35 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
-    feeder();
-    AT_PHASES.store(true, Ordering::Relaxed);
-    while WAITING.load(Ordering::Relaxed) > 0 {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    AT_PHASES.store(false, Ordering::Relaxed);
-    PHASES_DONE.store(true, Ordering::Relaxed);
-    tracing::info!(
-        queued_at_its_start = waiting,
-        ms = began.elapsed().as_millis() as u64,
-        "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
+    let skipped = should_skip_cached_startup_wait(
+        skip_cached_startup_wait(),
+        LISTED_QUEUED.load(Ordering::Acquire),
+        LISTED_COUNT.load(Ordering::Relaxed),
+        LISTED_WARM.load(Ordering::Relaxed),
     );
+    if !skipped {
+        feeder();
+        AT_PHASES.store(true, Ordering::Relaxed);
+        while WAITING.load(Ordering::Relaxed) > 0 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        AT_PHASES.store(false, Ordering::Relaxed);
+    }
+    // Also when not held: the render phases are built either way, and the
+    // world-load window and the quad prewarm at creation close here.
+    PHASES_DONE.store(true, Ordering::Relaxed);
+    if skipped {
+        tracing::info!(
+            queued = waiting,
+            "pipelines: the title's render phases are built, not held for cached pipelines; they continue in the background"
+        );
+    } else {
+        tracing::info!(
+            queued_at_its_start = waiting,
+            ms = began.elapsed().as_millis() as u64,
+            "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
+        );
+    }
     if keep_world_load() {
         tracing::info!(
             world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
@@ -1691,7 +1798,7 @@ fn progress() {
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                if hold && LISTED_QUEUED.load(Ordering::Acquire) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
@@ -2648,6 +2755,64 @@ mod tests {
         assert_eq!(flush_limit_s(Some("30")), 30);
         assert_eq!(flush_limit_s(Some("30 ")), 30);
         assert_eq!(flush_limit_s(Some("soon")), PRELOAD_FLUSH_S);
+    }
+
+    #[test]
+    fn startup_skip_requires_a_published_nonempty_list() {
+        assert!(!should_skip_cached_startup_wait(false, true, 1, 1));
+        assert!(!should_skip_cached_startup_wait(true, false, 1, 1));
+        assert!(!should_skip_cached_startup_wait(true, true, 0, 0));
+        assert!(should_skip_cached_startup_wait(true, true, 1, 1));
+    }
+
+    #[test]
+    fn startup_skip_requires_a_warm_cache() {
+        // The measured cold tail: 36.6k of 88.5k listed without a blob.
+        assert!(!should_skip_cached_startup_wait(true, true, 88_500, 88_500 - 36_600));
+        // No manifest (`LARP_WARM_MANIFEST=0`, `LARP_PIPELINE_BLOBS=0`): none known warm.
+        assert!(!should_skip_cached_startup_wait(true, true, 88_500, 0));
+        // At most 1% cold.
+        assert!(should_skip_cached_startup_wait(true, true, 88_500, 88_500));
+        assert!(should_skip_cached_startup_wait(true, true, 88_500, 88_500 - 885));
+        assert!(!should_skip_cached_startup_wait(true, true, 88_500, 88_500 - 886));
+        assert!(should_skip_cached_startup_wait(true, true, 50, 50));
+        assert!(!should_skip_cached_startup_wait(true, true, 50, 49));
+        assert!(!mostly_warm(u64::MAX, 0));
+        assert!(mostly_warm(u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn listed_count_is_published_before_queue_completion() {
+        let count = AtomicU64::new(0);
+        let queued = AtomicBool::new(false);
+        publish_listed_queue(42, &count, &queued);
+        assert!(queued.load(Ordering::Acquire));
+        assert_eq!(count.load(Ordering::Relaxed), 42);
+    }
+
+    #[test]
+    fn a_preload_run_keeps_the_startup_wait() {
+        // The cases christopear checked on #2056 one process at a time.
+        assert!(startup_wait_skip_asked(None, Some("0")));
+        assert!(startup_wait_skip_asked(Some("0"), Some("0")));
+        assert!(startup_wait_skip_asked(Some("false"), Some("0")));
+        assert!(!startup_wait_skip_asked(Some("1"), Some("0")));
+        assert!(!startup_wait_skip_asked(Some(" YES "), Some("0")));
+        assert!(!startup_wait_skip_asked(Some("on"), Some("off")));
+        assert!(!startup_wait_skip_asked(None, None));
+        assert!(!startup_wait_skip_asked(None, Some("1")));
+    }
+
+    #[test]
+    fn parse_startup_wait_disabled_handles_opt_out_values() {
+        assert!(!parse_startup_wait_disabled(None));
+        assert!(!parse_startup_wait_disabled(Some("")));
+        assert!(!parse_startup_wait_disabled(Some("1")));
+        assert!(!parse_startup_wait_disabled(Some("true")));
+        assert!(parse_startup_wait_disabled(Some("0")));
+        assert!(parse_startup_wait_disabled(Some(" off ")));
+        assert!(parse_startup_wait_disabled(Some("FALSE")));
+        assert!(parse_startup_wait_disabled(Some("no")));
     }
 
     #[test]
