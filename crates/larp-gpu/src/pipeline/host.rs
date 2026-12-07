@@ -5,6 +5,7 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
@@ -38,6 +39,7 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
+    described: OnceLock<String>,
 }
 
 // SAFETY: `inputs`'s `SemanticName` pointers reference the `CString` heap buffers owned by
@@ -98,6 +100,7 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
+            described: OnceLock::new(),
         }
     }
 }
@@ -177,6 +180,9 @@ impl GraphicsState {
     /// # Safety
     /// `at` points at a whole subobject of type `kind`.
     pub(crate) unsafe fn read(&mut self, kind: u32, at: *const u8) -> bool {
+        // Invalidate before reading or returning early so a caller's failed
+        // or partial update can never leave a stale cached description.
+        self.described.take();
         // SAFETY: the caller passes a whole subobject.
         unsafe {
             let data = at.add(4);
@@ -262,6 +268,9 @@ impl GraphicsState {
         names: Vec<CString>,
         fields: impl IntoIterator<Item = [u32; 6]>,
     ) {
+        // Invalidate before replacing names/inputs so a cached description
+        // from an earlier layout or default state is never reused.
+        self.described.take();
         self.names = names;
         self.inputs = self
             .names
@@ -281,7 +290,43 @@ impl GraphicsState {
 
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
-    pub(crate) fn describe(&self) -> String {
+    /// Cached across calls for the current state.
+    pub(crate) fn describe(&self) -> &str {
+        self.described.get_or_init(|| self.format_description())
+    }
+
+    pub(super) fn format_description(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(512);
+        let bounds = if self.depth_bounds { " depth-bounds" } else { "" };
+        let _ = write!(
+            out,
+            "{:?} {} {:?} {:?}{bounds} [",
+            self.blend, self.sample_mask, self.rasterizer, self.depth,
+        );
+        let mut input = String::with_capacity(64);
+        for (i, (e, name)) in self.inputs.iter().zip(&self.names).enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            input.clear();
+            let _ = write!(
+                input,
+                "{name:?} {} {} {} {} {} {}",
+                e.SemanticIndex, e.Format.0, e.InputSlot, e.AlignedByteOffset, e.InputSlotClass.0, e.InstanceDataStepRate
+            );
+            let _ = write!(out, "{input:?}");
+        }
+        let _ = write!(
+            out,
+            "] {} {} {:?} {} {:?}",
+            self.strip_cut.0, self.topology.0, self.targets, self.depth_format.0, self.samples
+        );
+        out
+    }
+
+    #[cfg(test)]
+    fn describe_legacy(&self) -> String {
         let inputs: Vec<String> = self
             .inputs
             .iter()
@@ -394,7 +439,7 @@ pub(crate) struct Stage {
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
-    pub(crate) plan: Plan,
+    pub(crate) plan: Arc<Plan>,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -450,7 +495,7 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
-    fn of(t: &Translated) -> Plan {
+    pub(super) fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -717,7 +762,7 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
-                plan: Plan::of(translated),
+                plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -920,7 +965,11 @@ impl HostPipeline {
         };
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
-        let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+        let state: Cow<'_, str> = if quad {
+            Cow::Owned(format!("{} quad mask", g.describe()))
+        } else {
+            Cow::Borrowed(g.describe())
+        };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
@@ -1553,6 +1602,293 @@ mod cache_tests {
         assert!(std::ptr::eq(first, device2(&hardware).expect("kept")));
         if two_devices {
             assert!(device2(&warp).is_none(), "another device asks afresh");
+        }
+    }
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use super::*;
+
+    fn push_input(g: &mut GraphicsState, name: &str, index: u32, format: DXGI_FORMAT, slot: u32, offset: u32) {
+        let cname = CString::new(name).unwrap();
+        g.names.push(cname);
+        let ptr = g.names.last().unwrap().as_ptr();
+        g.inputs.push(D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(ptr.cast()),
+            SemanticIndex: index,
+            Format: format,
+            InputSlot: slot,
+            AlignedByteOffset: offset,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        });
+    }
+
+    fn feed_subobject<T: Copy>(g: &mut GraphicsState, kind: u32, data: T) -> bool {
+        let mut buf = vec![0u8; 4 + std::mem::size_of::<T>()];
+        buf[..4].copy_from_slice(&kind.to_ne_bytes());
+        // SAFETY: `buf` holds `kind` at +0 and an unaligned `T` at +4.
+        unsafe {
+            buf.as_mut_ptr().add(4).cast::<T>().write_unaligned(data);
+            g.read(kind, buf.as_ptr())
+        }
+    }
+
+    fn feed_input_layout(
+        g: &mut GraphicsState,
+        elements: Option<&[D3D12_INPUT_ELEMENT_DESC]>,
+    ) -> bool {
+        #[repr(C)]
+        struct InputLayoutSubobject {
+            kind: u32,
+            _pad: u32,
+            layout: D3D12_INPUT_LAYOUT_DESC,
+        }
+        let layout = match elements {
+            Some(elements) => D3D12_INPUT_LAYOUT_DESC {
+                pInputElementDescs: elements.as_ptr(),
+                NumElements: elements.len() as u32,
+            },
+            None => D3D12_INPUT_LAYOUT_DESC {
+                pInputElementDescs: std::ptr::null(),
+                NumElements: 0,
+            },
+        };
+        let subobject = InputLayoutSubobject { kind: 12, _pad: 0, layout };
+        // SAFETY: `subobject` holds kind 12 at +0 and `D3D12_INPUT_LAYOUT_DESC` at +8.
+        unsafe { g.read(12, std::ptr::from_ref(&subobject).cast()) }
+    }
+
+    #[test]
+    fn graphics_state_describe_matches_legacy_format() {
+        let default_state = GraphicsState::default();
+        assert_eq!(default_state.describe(), default_state.describe_legacy());
+
+        let mut custom = GraphicsState::default();
+        custom.depth_bounds = true;
+        custom.sample_mask = 0x0F0F_00FF;
+        custom.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        custom.depth.DepthEnable = false.into();
+        custom.targets.NumRenderTargets = 2;
+        custom.targets.RTFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        custom.targets.RTFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        custom.depth_format = DXGI_FORMAT_D32_FLOAT;
+        custom.samples = DXGI_SAMPLE_DESC { Count: 4, Quality: 1 };
+        custom.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF;
+        custom.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        push_input(&mut custom, "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0);
+        assert_eq!(custom.describe(), custom.describe_legacy());
+
+        push_input(&mut custom, "TEXCOORD", 1, DXGI_FORMAT_R16G16_FLOAT, 1, 12);
+        push_input(&mut custom, "COLOR\"SPECIAL", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 24);
+        custom.described.take();
+        assert_eq!(custom.describe(), custom.describe_legacy());
+        // Cached pointer stays stable across repeated calls.
+        assert_eq!(custom.describe().as_ptr(), custom.describe().as_ptr());
+    }
+
+    #[test]
+    fn graphics_state_read_invalidates_cached_describe() {
+        let mut state = GraphicsState::default();
+        let initial = state.describe().to_owned();
+        assert_eq!(initial, state.describe_legacy());
+
+        assert!(feed_subobject(&mut state, 9, 0x0F0F_00FFu32));
+        let after_mask = state.describe().to_owned();
+        assert_ne!(after_mask, initial);
+        assert_eq!(after_mask, state.describe_legacy());
+
+        assert!(feed_subobject(&mut state, 14, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0));
+        let after_topology = state.describe().to_owned();
+        assert_ne!(after_topology, after_mask);
+        assert_eq!(after_topology, state.describe_legacy());
+
+        let mut depth1 = state.depth1();
+        depth1.DepthBoundsTestEnable = true.into();
+        depth1.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        assert!(feed_subobject(&mut state, 21, depth1));
+        let after_depth = state.describe().to_owned();
+        assert_ne!(after_depth, after_topology);
+        assert_eq!(after_depth, state.describe_legacy());
+
+        let name = CString::new("POSITION").unwrap();
+        let elements = [D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(name.as_ptr().cast()),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32B32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: 0,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        }];
+        assert!(feed_input_layout(&mut state, Some(&elements)));
+        let after_inputs = state.describe().to_owned();
+        assert_ne!(after_inputs, after_depth);
+        assert_eq!(after_inputs, state.describe_legacy());
+        assert_eq!(state.describe().as_ptr(), state.describe().as_ptr());
+    }
+
+    #[test]
+    fn graphics_state_read_unknown_kind_after_mutation_invalidates_describe() {
+        let mut state = GraphicsState::default();
+        let initial = state.describe().to_owned();
+        assert_eq!(initial, state.describe_legacy());
+
+        assert!(feed_subobject(&mut state, 17, DXGI_SAMPLE_DESC { Count: 4, Quality: 1 }));
+        assert!(!feed_subobject(&mut state, 999, 0u32));
+        let after_unknown = state.describe().to_owned();
+        assert_ne!(after_unknown, initial);
+        assert_eq!(after_unknown, state.describe_legacy());
+
+        assert!(feed_subobject(&mut state, 13, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF.0));
+        assert!(!feed_input_layout(&mut state, None));
+        let after_null_layout = state.describe().to_owned();
+        assert_ne!(after_null_layout, after_unknown);
+        assert_eq!(after_null_layout, state.describe_legacy());
+    }
+
+    #[test]
+    fn graphics_state_set_input_layout_invalidates_cached_describe() {
+        let mut state = GraphicsState::default();
+        let initial = state.describe().to_owned();
+        assert_eq!(initial, state.describe_legacy());
+
+        state.set_input_layout(
+            vec![CString::new("POSITION").unwrap()],
+            [[0, 118, 0, 0, 0, 0]],
+        );
+        let after_first = state.describe().to_owned();
+        assert_ne!(after_first, initial);
+        assert_eq!(after_first, state.describe_legacy());
+        assert_eq!(state.describe().as_ptr(), state.describe().as_ptr());
+
+        state.set_input_layout(
+            vec![
+                CString::new("POSITION").unwrap(),
+                CString::new("TEXCOORD").unwrap(),
+            ],
+            [[0, 6, 0, 0, 0, 0], [1, 16, 1, 12, 1, 1]],
+        );
+        let after_second = state.describe().to_owned();
+        assert_ne!(after_second, after_first);
+        assert_eq!(after_second, state.describe_legacy());
+        assert_eq!(state.describe().as_ptr(), state.describe().as_ptr());
+
+        state.set_input_layout(Vec::new(), std::iter::empty());
+        assert_eq!(state.describe(), initial);
+        assert_eq!(state.describe(), state.describe_legacy());
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+    use larp_shader::emit::{EVERY_ENTRY, HostShader, SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, UserData, sites};
+    use larp_shader::resource::RootIndexedView;
+    use larp_shader::{HwStage, ResourceType, RootType, UsedResource};
+
+    fn sample_translated() -> Translated {
+        let host = HostShader {
+            stage: HwStage::Ps,
+            dxil: Vec::new(),
+            user_data: vec![
+                UserData { index: 0, slot: 0, root: RootType::Constants, dword: 0 },
+                UserData { index: 1, slot: 1, root: RootType::Table, dword: 0 },
+                UserData { index: 2, slot: 2, root: RootType::Table, dword: 0 },
+                UserData { index: 3, slot: 3, root: RootType::Other(USER_VIEW_BIAS), dword: 0 },
+                UserData { index: 4, slot: 4, root: RootType::Other(sites::USER_RTAS), dword: 2 },
+            ],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: vec![0],
+            root_srvs: vec![SLOT_TABLES, SLOT_MEMORY, sites::SLOT_RTAS],
+            root_uavs: Vec::new(),
+            root_indexed_views: vec![RootIndexedView {
+                table_slot: 1,
+                constant_slot: 0,
+                constant_dword: 1,
+                byte_offset: 64,
+                shift: 5,
+            }],
+            half_views: vec![(1, 16), (2, 8)],
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: vec![(1, 0, 64, 1), (2, 16, 128, 0)],
+            slot_views: vec![(1, 3), (2, EVERY_ENTRY)],
+        };
+        let used = vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 1,
+                slot: 1,
+            },
+            UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Table,
+                table_offset_dwords: 16,
+                lower_bound: 1,
+                stride: 0,
+                dwords: 4,
+                user_data: 1,
+                slot: 1,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 4,
+                dwords: 4,
+                user_data: 2,
+                slot: 2,
+            },
+        ];
+        Translated::for_test(host, used)
+    }
+
+    #[test]
+    fn translated_plan_is_cached_and_shared_via_arc() {
+        let translated = sample_translated();
+        let expected = Plan::of(&translated);
+        let first = translated.plan();
+        let second = translated.plan();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| s.spawn(|| translated.plan()))
+                .collect();
+            for handle in handles {
+                let shared = handle.join().unwrap();
+                assert!(Arc::ptr_eq(&first, &shared));
+            }
+        });
+
+        assert_eq!(first.lists, expected.lists);
+        assert_eq!(first.memory, expected.memory);
+        assert_eq!(first.structures, expected.structures);
+        assert_eq!(first.biased, expected.biased);
+        assert_eq!(first.structure_user, expected.structure_user);
+        assert_eq!(first.table_used, expected.table_used);
+        assert_eq!(first.tables.len(), expected.tables.len());
+        for (got, exp) in first.tables.iter().zip(&expected.tables) {
+            assert_eq!(got.slot, exp.slot);
+            assert_eq!(got.used, exp.used);
+            assert_eq!(got.named, exp.named);
+            assert_eq!(got.named_bits, exp.named_bits);
+            assert_eq!(got.indexed, exp.indexed);
+            assert_eq!(got.halves, exp.halves);
+            assert_eq!(got.half_dwords, exp.half_dwords);
+            assert_eq!(got.slot_bits, exp.slot_bits);
+            assert_eq!(got.every_slot, exp.every_slot);
+            #[cfg(feature = "diagnostics")]
+            assert_eq!(got.constant_reads, exp.constant_reads);
         }
     }
 }
