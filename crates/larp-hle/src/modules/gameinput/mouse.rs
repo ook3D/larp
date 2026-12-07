@@ -2136,7 +2136,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_LBUTTONDOWN => {
-            if crate::settings::is_open() || REBIND_CAPTURING.load(Ordering::Relaxed) {
+            if crate::settings::is_open() || crate::trainer::is_open() || REBIND_CAPTURING.load(Ordering::Relaxed) {
                 return false;
             }
             if !CAPTURED.load(Ordering::Relaxed) && super::maps_keys() {
@@ -2218,6 +2218,7 @@ pub fn handle_window_message(
                 set_capture(hwnd, false);
             } else if !is_repeat
                 && !crate::settings::is_open()
+                && !crate::trainer::is_open()
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
                 if wparam == 0x74 /* VK_F5 */ {

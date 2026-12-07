@@ -134,3 +134,11 @@ Enhanced `larp.exe` loads `.dll` and `.asi` mods natively at startup — no `xin
 2. Drop your trainer `.dll` or `.asi` (e.g., `worldsmith.dll`) into `Larp\mods\`.
 3. **Z-ROX Controller Hold (`LARP_TRAINER=1`):** When `LARP_TRAINER=1` is set, `larp.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
 4. Set `$env:LARP_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.
+
+### Built-in trainer (`F4`)
+
+Game build 1.0.2.1 only; `LARP_TRAINER=0` turns it off. `F4` shows or hides a menu at the left of the picture (or both sticks pressed in on a pad). Arrows (d-pad) move and change values, `Enter` (A) uses an item, `Esc` (B) goes back, `Backspace` erases while typing. While the menu is open the game gets no keyboard or pad input, and nothing held while it was open stays pressed after it closes.
+
+What the items do is data: `trainer.toml` beside `larp.exe` (or `LARP_TRAINER_SPEC`), else the compiled-in copy of `crates/larp-hle/src/trainer/default.toml`, whose comments give the schema. Every game function an item calls is checked against the bytes the spec expects at the start; an item that does not match is greyed out and never runs. Items run inside the game's script VM, once a frame of play, on the game's own thread.
+
+The compiled-in spec has Player (position, health, god mode, freeze, invisible), Wanted (level, never wanted, set, clear), Teleport (to the map's waypoint, to a list of places, save and go back to a position), Vehicle (back into the last vehicle, repair, flip upright, spawn from a list or by model name, at the wheel, indestructible vehicle, noclip) and World (clock, time presets, freeze time, weather, time scale) items. Indestructible vehicle keeps the vehicle the player is in (and any got into or spawned while it is on) from taking damage, burning or blowing up (tyre bursts are not covered: no game function for them was found). Noclip flies the vehicle the player is in (on foot it would hang the game), while the menu is closed: `W` `S` forward and back where the camera looks, `A` `D` left and right, `E` `Q` up and down, `Shift` faster (or the left stick and the triggers).

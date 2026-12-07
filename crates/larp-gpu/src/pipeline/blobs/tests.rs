@@ -93,7 +93,7 @@ impl Driver {
 }
 
 fn disk(root: &Path, identity: WindowsIdentity) -> Store {
-    Store::new(root, Scope::NativeWindows(Some(identity)))
+    Store::new(root, Scope::NativeWindows(Some(identity), None))
 }
 
 fn entry(store: &Store) -> PathBuf {
@@ -196,6 +196,40 @@ fn pix_change_preserves_both_blob_sets() {
 }
 
 #[test]
+fn windows_own_runtime_keeps_its_blobs_apart_from_the_agility_runtime() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let agility = disk(&scratch.0, A);
+    let os = Store::new(&scratch.0, Scope::NativeWindows(Some(A), Some("os10.0.26100.1")));
+    // The Agility SDK's runtime keeps the folder entries had before.
+    assert_eq!(
+        agility.entries.as_deref().unwrap().file_name().unwrap().to_str().unwrap(),
+        format!("blobs-windows-v1-{}-{:016x}-plain", blake3::Hash::from_bytes(A.adapter), A.driver)
+    );
+    assert_ne!(agility.entries, os.entries);
+    for (store, blob) in [(&agility, BLOB_A), (&os, BLOB_B)] {
+        assert!(!driver.request(store, blob, true));
+        driver.assert_calls(&[Call::Compiled]);
+        await_persistence(store, blob);
+    }
+    for (store, blob) in [(&agility, BLOB_A), (&os, BLOB_B)] {
+        assert!(!driver.request(store, blob, false));
+        driver.assert_calls(&[Call::Accepted(blob)]);
+    }
+}
+
+#[test]
+fn file_versions_are_read_from_the_fixed_file_info() {
+    let mut dll = b"MZ padding".to_vec();
+    dll.extend_from_slice(&0xFEEF_04BD_u32.to_le_bytes());
+    dll.extend_from_slice(&0x0001_0000_u32.to_le_bytes());
+    dll.extend_from_slice(&((10 << 16) | 0_u32).to_le_bytes());
+    dll.extend_from_slice(&((26100 << 16) | 7309_u32).to_le_bytes());
+    assert_eq!(file_version(&dll), Some([10, 0, 26100, 7309]));
+    assert_eq!(file_version(b"no version here"), None);
+}
+
+#[test]
 fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory() {
     let scratch = Scratch::new();
     let driver = Driver::default();
@@ -207,7 +241,7 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
         write(&scratch.0.join(folder), PSO, blob, false);
     }
 
-    let memory = Store::new(&scratch.0, Scope::NativeWindows(None));
+    let memory = Store::new(&scratch.0, Scope::NativeWindows(None, None));
     assert!(memory.entries.is_none());
     assert!(!driver.request(&memory, BLOB_A, true));
     driver.assert_calls(&[Call::Compiled]);
@@ -216,7 +250,7 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     drop(memory);
 
-    let next_process = Store::new(&scratch.0, Scope::NativeWindows(None));
+    let next_process = Store::new(&scratch.0, Scope::NativeWindows(None, None));
     assert!(!next_process.on_disk(PSO));
     assert_eq!(
         fs::read_dir(&scratch.0).unwrap().count(),

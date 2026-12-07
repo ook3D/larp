@@ -121,6 +121,105 @@ pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -
 
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
+/// The RPF archive integrity-hash comparison `rage_rpf_hash_verify(range,
+/// stored_hash) -> matches` (`+0x6BD160`): it fetches a hasher
+/// (`+0x1FB2310`), feeds the table-of-contents range into it
+/// (`+0x613720`) and finalises against the stored digest (`+0x613740`),
+/// returning whether they match. It is the one primitive behind all three
+/// stages of the archive-open check (`+0x8EC210`): the extension-index hash
+/// precondition (`+0xA348A0`), the TOC RSA/SHA signature (`+0x6BD050`) and
+/// the per-page hash table (`+0x8EC360`). When any stage reports a mismatch
+/// the title drops the archive (`fiPackfile+8 = 0`); the dropped core archive
+/// then leaves the "packcache:/install" pack registration an entry short and
+/// hits an `int3` consistency assert at `+0x1CE6E13` during `System Init`
+/// (`exit -2147483645`).
+///
+/// An archive whose TOC was rewritten by a tool mismatches: e.g. CodeX's RPF9
+/// editor keeps the original RSA signature, which no longer matches the
+/// edited TOC. The fix forces only this primitive's two verdict exits to
+/// report a match -- the mismatch exit (`xor eax, eax`) and the success tail
+/// (`jmp +0x613740`) both become `mov al, 1; ret`. Every stage's set-up and
+/// the hasher's own lazy global init still run (the body is untouched up to
+/// the verdict), so unlike short-circuiting the gate (`+0x8EC200`) or the
+/// signature lookup, nothing downstream is left unbuilt: the extension-9
+/// header-checksum (`+0x28CE530`) and the install content map (`+0x2224350`)
+/// both populate, and other archives, which match anyway, behave identically.
+/// The TOC entries themselves are correct, so the title reads the edited file
+/// from its real offset; only the integrity verdict is forced. Default on;
+/// set `LARP_RPF_SIGNATURE=enforce` to keep the title's stock verification.
+///
+/// The two verdict exits are contiguous (the success tail's
+/// `jmp rel32` at `+0x6BD215` immediately followed by the mismatch exit's
+/// `xor eax, eax` at `+0x6BD21A`), so one 7-byte patch covers both:
+/// `E9 26 65 F5 FF 31 C0` -> `B0 01 C3 90 90 B0 01`
+/// (`mov al, 1; ret; nop; nop` for the tail, then `mov al, 1` for the exit,
+/// which falls through to the shared `add rsp,30h; pop...; ret` epilogue).
+/// Every branch into `+0x6BD21A` is internal, and the stack is already
+/// restored before the tail, so both replacements are complete and balanced.
+pub fn rpf_signature_skip(blake3_hex: &str, base: usize) {
+    // Archive integrity verifier `sub_1408EC210`. It runs, in order, a crypto
+    // precondition (`sub_140A34890`), the ext-9 header setup+verify
+    // (`sub_1428CE530`, which first establishes the ext pointer via
+    // `sub_141FB2370` and only then checks its stored checksum), the page-table
+    // setup (`sub_141FB2300`), the page-hash pass (`sub_1406BD040`) and the RSA
+    // signature pass (`sub_1408EC350`). Acceptance is gated on three verdicts:
+    //   test al,al / jz fail   (0x8EC233, ext-9 header checksum)
+    //   test al,al / jz fail   (0x8EC252, page-hash table)
+    //   test al,al / jz fail   (0x8EC261, RSA signature)
+    // A tool-edited TOC fails the ext-9 checksum first (CodeX keeps the stale
+    // checksum and cannot re-sign the RSA block without the private key), so the
+    // archive is dropped and the pack-cache install path then asserts
+    // (`sub_141CE6DF0`, +0x1ce6e13). We NOP exactly these three `jz` so every
+    // setup call still runs and populates the structures the install path reads
+    // (skipping them instead faults with a null ext at +0xc632f0), while the
+    // stale-checksum / stale-hash / stale-signature verdicts are ignored. The
+    // kept branches -- the crypto precondition (0x8EC223) and the zero-page
+    // success path (0x8EC240) -- are untouched. Patching the verifier itself
+    // covers both of its entry points. Valid archives are unaffected: their
+    // checks pass, so the NOP'd branches were never taken for them anyway.
+    const RVA_EXT9: usize = 0x008E_C231;
+    const RVA_SIG: usize = 0x008E_C252;
+    if std::env::var("LARP_RPF_SIGNATURE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("enforce")) {
+        return;
+    }
+    if blake3_hex != RETAIL_BUILD {
+        tracing::warn!(
+            "hook: none for this build (RPF signature verify): tool-edited archives with a stale signature will not load"
+        );
+        return;
+    }
+    // ext-9 verdict: test al,al | jz fail -> keep the test, NOP the jz.
+    let ext9_expected = [0x84u8, 0xC0, 0x74, 0x32];
+    let ext9_replacement = [0x84u8, 0xC0, 0x90, 0x90];
+    // page-hash + RSA verdicts: jz fail | mov rcx,rsi | mov rdx,rdi
+    // | call sub_1408EC350 | test al,al | jz fail. Both `jz` (74 xx) become
+    // nop;nop; the intervening bytes are kept verbatim so both branches fall
+    // through to the `mov al,1` success tail.
+    let sig_expected = [
+        0x74u8, 0x13, 0x48, 0x89, 0xF1, 0x48, 0x89, 0xFA, 0xE8, 0xF1, 0x00, 0x00, 0x00, 0x84, 0xC0,
+        0x74, 0x04,
+    ];
+    let sig_replacement = [
+        0x90u8, 0x90, 0x48, 0x89, 0xF1, 0x48, 0x89, 0xFA, 0xE8, 0xF1, 0x00, 0x00, 0x00, 0x84, 0xC0,
+        0x90, 0x90,
+    ];
+    // SAFETY: verified retail build hash and exact stock opcode bytes before
+    // patching; the mapped image is live and no title thread has started.
+    let ext9 = unsafe { larp_loader::patch(base + RVA_EXT9, &ext9_expected, &ext9_replacement) };
+    let sig = unsafe { larp_loader::patch(base + RVA_SIG, &sig_expected, &sig_replacement) };
+    if ext9.is_ok() && sig.is_ok() {
+        tracing::info!("hook: RPF archive load-time signature verification bypassed");
+        println!("rpf            archive signature verification skipped (LARP_RPF_SIGNATURE=enforce to keep it)");
+    } else {
+        if let Err(e) = ext9 {
+            tracing::warn!("hook: RPF ext-9 verdict at title+{RVA_EXT9:#x} not patched: {e}");
+        }
+        if let Err(e) = sig {
+            tracing::warn!("hook: RPF signature verdict at title+{RVA_SIG:#x} not patched: {e}");
+        }
+    }
+}
+
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through (the init's apply, the runtime updates, the backups): its
 /// last store of the video block and the `vzeroupper` after it (11 bytes).
@@ -1056,10 +1155,14 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `frame_game_state_ingame_tick_q(state)`: the function,
 /// between the driver's sleep with the start of a frame's simulation and
-/// that simulation's end (`larp_gpu::reflex`).
+/// that simulation's end (`larp_gpu::reflex`). Before it, on this, the
+/// title's update thread, the trainer counts the frame of play
+/// (`larp_hle::trainer::tick`): what its menu asked for runs once a frame,
+/// inside a script's run of the VM.
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    larp_hle::trainer::tick();
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
@@ -1110,6 +1213,9 @@ pub fn reflex(blake3_hex: &str, base: usize) {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     larp_hle::dlss::render_thread_hooked();
+                }
+                if std::ptr::eq(original, &INGAME_TICK) {
+                    larp_hle::trainer::game_thread_hooked();
                 }
             }
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),

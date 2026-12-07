@@ -415,6 +415,49 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// The trainer's share of a poll (`crate::trainer`): its pad actions and
+/// the keys held. While it takes the input (open, or let go of after it
+/// closed) the title gets pads at rest and no keys, and the settings menu
+/// gets nothing either.
+fn trainer_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+    use crate::trainer;
+    if !trainer::active() {
+        return false;
+    }
+    const BUTTONS: [(u32, u32); 6] = [
+        (UP, trainer::PAD_UP),
+        (DOWN, trainer::PAD_DOWN),
+        (LEFT, trainer::PAD_LEFT),
+        (RIGHT, trainer::PAD_RIGHT),
+        (A, trainer::PAD_CONFIRM),
+        (B, trainer::PAD_BACK),
+    ];
+    let mut held = 0;
+    for pad in pads.iter().flatten() {
+        // Both sticks pressed in open and close it.
+        if pad.buttons & (LEFT_STICK | RIGHT_STICK) == LEFT_STICK | RIGHT_STICK {
+            held |= trainer::PAD_TOGGLE;
+        }
+        held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
+        for (on, action) in [
+            (pad.left_y > 0.5, trainer::PAD_UP),
+            (pad.left_y < -0.5, trainer::PAD_DOWN),
+            (pad.left_x < -0.5, trainer::PAD_LEFT),
+            (pad.left_x > 0.5, trainer::PAD_RIGHT),
+        ] {
+            if on {
+                held |= action;
+            }
+        }
+    }
+    // Steering (forward, right, up) for the trainer's items that move the
+    // player: the left stick and the triggers of the first pad.
+    let stick = pads.iter().flatten().next().map_or([0.0; 3], |p| [p.left_y, p.left_x, p.right_trigger - p.left_trigger]);
+    let raw: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let anything = !keys.is_empty() || pads.iter().flatten().any(PadState::pressed);
+    trainer::input(held, stick, &raw, anything)
+}
+
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard. While the menu takes the input
 /// the title gets pads at rest and no keys.
@@ -810,8 +853,9 @@ impl Hub {
         let keys = record_keys(keys);
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
-        // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        // the trainer, the settings overlay or pipeline prewarm owns input.
+        let blocked =
+            trainer_input(&pads, &keys) || menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);

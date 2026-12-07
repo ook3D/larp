@@ -1,0 +1,832 @@
+# The trainer's compiled-in spec (F4). Copy this file next to larp.exe as
+# trainer.toml (or point LARP_TRAINER_SPEC at a copy) to change it; a file
+# that does not parse is reported in the menu and this one is used instead.
+#
+# Addresses are offsets in game_scarlett_master.exe (an address at IDA's base
+# 0x140000000 is taken as its offset too). Every function an item calls names
+# the bytes at its start (`verify`); an item whose bytes do not match is
+# greyed out and never runs.
+#
+# [[source]]  a value the game gives when an item needs it:
+#   kind = "call"    rva, args, type (of the result)        a function's result
+#   kind = "native"  rva (the handler), args, ret (slots)   a script command's results
+#   kind = "address" rva or from (a source), offsets         an address
+#   kind = "read"    rva or from, offsets, type              what is read there
+#   kind = "first"   of = [sources]                          the first that is there
+#   a source that is 0 is not there (nonzero = false allows 0); `missing` is
+#   what the menu says then ("Not in a vehicle").
+#
+# [[action]]  an item of the menu:
+#   id, label, category, about
+#   kind = "call" | "native" | "write" | "button" | "toggle" | "slider" | "list" | "text" | "readout"
+#   one op inline (rva, args[, ret] for a call or native; rva or from, offsets,
+#   type, value for a write), or lists of ops: ops / on, off, hold (a toggle's:
+#   on when switched on, off when switched off, hold every frame while on)
+#   each op in a list: { op = "call" | "native" | "write", ... },
+#   { op = "wait", frames } (the rest runs that many frames later) or
+#   { op = "store", name, value } (kept as `stored:<name>` until larp quits)
+#   a call or native may require = true (its result not 0) or
+#   require = { at, type, mask, equals } (what its result points at; with
+#   of = <argument>, what that argument's first slot points at), tried
+#   again `retries` times `every` frames, else the run fails with `fail`;
+#   on_fail = [ops] run when an item's ops fail
+#   slider: min, max, step, default, live (run at each change)
+#   list: items = ["a", "b"] or [{ label, value | values = [..], text }]
+#   text: default, max (characters)
+#   readout: reads = [{ rva, offsets, type } or { from, slot, at, type }], format ("{0:02}:{1:02}")
+#
+# An argument (or a written value) is a number (integers 64-bit, floats f32),
+# a name (slider, pick, on, text, text_hash, text_hash64, scratch:<name> (64
+# zeroed bytes for the run: an out-parameter), stored:<name>, or a source),
+# or a table { type = "u32", value = 1 } / { type = "f32", from = "slider" } /
+# { type = "f32", from = "a_source", slot = 1, at = [0x10], lane = 2,
+# scale = 1.0, add = 1.0 } / { type = "vec3", x, y, z } (a position: two
+# slots) / { from = "steer", position, heading, speed } (a position moved by
+# the noclip keys) / { from = "turn", heading, rate }.
+# A list item's `values` are `pick` (`slot` picks one).
+# Types: i8 u8 i16 u16 i32 u32 i64 u64 f32 f64 bool ptr.
+
+build = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93"
+
+# --- World: the game clock -------------------------------------------------
+# The clock is a static object at 0x14AB5CDC0: a date, then the time of day as
+# hours, minutes, seconds, milliseconds (int32 each, +0x10..+0x1C).
+# sub_141AB9B20(hour, minute, second) sets the time: it checks the values
+# (sub_144EBB770), writes them (sub_144EBB720), restarts the minute's
+# accumulator and tells the systems that follow the clock how far it moved
+# (sub_141AB9BE0). The clock's update (sub_1415120B0) does not advance while
+# sub_143013890 is true: byte 0x1492E0031 (the scripts' pause) or 0x148004560.
+
+[[action]]
+id = "clock"
+label = "Time of day"
+category = "World"
+about = "The game clock, as it runs."
+kind = "readout"
+reads = [
+    { rva = 0xAB5CDD0, type = "i32", verify = { rva = 0x0580D0, bytes = "45 89 C1 49 89 D0 48 89 CA 48 8D 0D F0 4C B0 0A" } },
+    { rva = 0xAB5CDD4, type = "i32" },
+]
+format = "{0:02}:{1:02}"
+
+[[action]]
+id = "set_hour"
+label = "Set hour"
+category = "World"
+about = "Left and right choose the hour; Enter sets the clock to it."
+kind = "slider"
+min = 0
+max = 23
+step = 1
+default = 12
+rva = 0x1AB9B20
+args = [{ type = "u32", from = "slider" }, 0, 0]
+verify = "56 57 53 48 83 EC 50 C5 FC 10 05 91 32 0A 09 45"
+
+[[action]]
+id = "time_preset"
+label = "Time preset"
+category = "World"
+about = "Left and right choose a time; Enter sets the clock to it."
+kind = "list"
+items = [
+    { label = "Dawn 06:00", value = 6 },
+    { label = "Noon 12:00", value = 12 },
+    { label = "Dusk 19:00", value = 19 },
+    { label = "Midnight 00:00", value = 0 },
+]
+rva = 0x1AB9B20
+args = [{ type = "u32", from = "pick" }, 0, 0]
+verify = "56 57 53 48 83 EC 50 C5 FC 10 05 91 32 0A 09 45"
+
+[[action]]
+id = "freeze_time"
+label = "Freeze time"
+category = "World"
+about = "Holds the clock where it is (the scripts' clock pause, set every frame). Off lets it run, even if a mission had paused it."
+kind = "toggle"
+hold = [{ op = "write", rva = 0x92E0031, type = "u8", value = 1, verify = { rva = 0x3013890, bytes = "8A 05 9B C7 2C 06 0A 05 C4 0C FF 04 24 01 C3" } }]
+off = [{ op = "write", rva = 0x92E0031, type = "u8", value = 0 }]
+
+# --- World: weather ---------------------------------------------------------
+# The weather native (0x01F6A4A5A6E8B0E5, handler 0x143E920D0, sub_143E950F0):
+# (hash type, bool, bool, bool, float, bool, bool). (type, 1, 1, 0, 0.0, 0, 0)
+# makes `type` the weather at once and keeps it (sub_142371E60: previous =
+# next = persistent, the override cleared). A type is joaat of its lower-case
+# name; an unknown one does nothing (sub_141CD5210).
+
+[[action]]
+id = "weather"
+label = "Weather"
+category = "World"
+about = "Left and right choose a weather; Enter sets it at once and keeps it."
+kind = "list"
+items = [
+    { label = "Sunny", text = "sunny" },
+    { label = "Clear", text = "am_clear" },
+    { label = "High pressure", text = "highpressure" },
+    { label = "Drizzle", text = "drizzle" },
+    { label = "Rain", text = "rain" },
+    { label = "Thunder", text = "thunder" },
+    { label = "Thunderstorm", text = "thunderstorm" },
+    { label = "Fog", text = "fog" },
+    { label = "Hurricane", text = "hurricane" },
+]
+op = "native"
+rva = 0x3E920D0
+args = ["text_hash", 1, 1, 0, 0.0, 0, 0]
+verify = [
+    { rva = 0x3E920D0, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 5E 48" },
+    { rva = 0x3E92140, bytes = "48 B9 E5 B0 E8 A6 A5 A4 F6 01" },
+]
+
+[[action]]
+id = "clear_weather"
+label = "Weather back to its cycle"
+category = "World"
+about = "Lets the weather change on its own again (CLEAR_WEATHER_TYPE_PERSIST)."
+kind = "native"
+rva = 0x3E83470
+verify = [
+    { rva = 0x3E83470, bytes = "56 48 83 EC 20 83 79 10 00 78 21 48 8D 35 5E 10" },
+    { rva = 0x3E8349F, bytes = "48 B9 A3 01 A2 27 16 B5 E1 EC" },
+]
+
+# --- Player -----------------------------------------------------------------
+# Natives take a context { u64 *args, u64 *ret, i32 argc, i32 retc } and are
+# verified by their first bytes and by their `mov rcx, <native hash>`, which
+# is unique to each. A ped handle is two slots (a 128-bit script id); a
+# position two (x, y, z, pad as f32 lanes).
+
+[[source]]
+name = "player_ped"
+kind = "native"
+rva = 0x4504480
+ret = 2
+verify = [
+    { rva = 0x4504480, bytes = "56 57 53 48 83 EC 30 83 79 10 00 48 89 CE 78 37" },
+    { rva = 0x45044CA, bytes = "48 B9 77 8A 9D F6 1F F1 71 64" },
+]
+
+[[source]]
+name = "player_coords"
+kind = "native"
+rva = 0x3C09D00
+args = ["player_ped", 0]
+ret = 2
+verify = [
+    { rva = 0x3C09D00, bytes = "56 57 53 48 83 EC 40 83 79 10 00 48 89 CE 78 4F" },
+    { rva = 0x3C09D62, bytes = "48 B9 F9 A0 92 57 B2 0B 66 6C" },
+]
+
+[[action]]
+id = "coords"
+label = "Position"
+category = "Player"
+about = "Where the player is (GET_ENTITY_COORDS of PLAYER_PED_ID)."
+kind = "readout"
+reads = [
+    { from = "player_coords", lane = 0, type = "f32" },
+    { from = "player_coords", lane = 1, type = "f32" },
+    { from = "player_coords", lane = 2, type = "f32" },
+]
+format = "{0:.1}  {1:.1}  {2:.1}"
+
+[[action]]
+id = "health"
+label = "Health"
+category = "Player"
+about = "The player's health (GET_ENTITY_HEALTH)."
+kind = "readout"
+reads = [{ from = "player_health", type = "i32" }]
+format = "{0}"
+
+[[source]]
+name = "player_health"
+kind = "native"
+rva = 0x3C09F50
+args = ["player_ped"]
+ret = 1
+verify = [
+    { rva = 0x3C09F50, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 3B 48" },
+    { rva = 0x3C09F9D, bytes = "48 B9 78 78 C9 7D 08 3F 8C 15" },
+]
+
+# SET_ENTITY_INVINCIBLE (entity, bool): for the local player a lock bit
+# (reason "script") the game's damage checks honour; set again every frame
+# so that a mission that clears it does not end it.
+[[action]]
+id = "god_mode"
+label = "God mode"
+category = "Player"
+about = "The player cannot be hurt (SET_ENTITY_INVINCIBLE, set every frame)."
+kind = "toggle"
+hold = [{ op = "native", rva = 0x3C14370, args = ["player_ped", 1], verify = [
+    { rva = 0x3C14370, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 39 48" },
+    { rva = 0x3C143BB, bytes = "48 B9 C9 78 3C 5A 47 03 D9 3B" },
+] }]
+off = [{ op = "native", rva = 0x3C14370, args = ["player_ped", 0], verify = [
+    { rva = 0x3C14370, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 39 48" },
+    { rva = 0x3C143BB, bytes = "48 B9 C9 78 3C 5A 47 03 D9 3B" },
+] }]
+
+[[action]]
+id = "freeze_player"
+label = "Freeze in place"
+category = "Player"
+about = "Holds the player where they stand (FREEZE_ENTITY_POSITION)."
+kind = "toggle"
+on = [{ op = "native", rva = 0x3C08A00, args = ["player_ped", 1], verify = [
+    { rva = 0x3C08A00, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 39 48" },
+    { rva = 0x3C08A4B, bytes = "48 B9 85 04 61 82 AB 68 4E 29" },
+] }]
+off = [{ op = "native", rva = 0x3C08A00, args = ["player_ped", 0], verify = [
+    { rva = 0x3C08A00, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 39 48" },
+    { rva = 0x3C08A4B, bytes = "48 B9 85 04 61 82 AB 68 4E 29" },
+] }]
+
+[[action]]
+id = "invisible"
+label = "Invisible"
+category = "Player"
+about = "Hides the player (SET_ENTITY_VISIBLE)."
+kind = "toggle"
+on = [{ op = "native", rva = 0x3C14F80, args = ["player_ped", 0], verify = [
+    { rva = 0x3C14F80, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 39 48" },
+    { rva = 0x3C14FCB, bytes = "48 B9 03 4B 6B E8 D0 7E B2 37" },
+] }]
+off = [{ op = "native", rva = 0x3C14F80, args = ["player_ped", 1], verify = [
+    { rva = 0x3C14F80, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 39 48" },
+    { rva = 0x3C14FCB, bytes = "48 B9 03 4B 6B E8 D0 7E B2 37" },
+] }]
+
+# --- Wanted level -------------------------------------------------------------
+# The wanted natives take the player's PED (not the player's index). Setting
+# a level of 0 does nothing: CLEAR_PLAYER_WANTED_LEVEL does that.
+
+[[source]]
+name = "wanted_level"
+kind = "native"
+rva = 0x3E885A0
+args = ["player_ped"]
+ret = 1
+nonzero = false
+verify = [
+    { rva = 0x3E885A0, bytes = "56 48 83 EC 30 83 79 10 00 48 89 CE 78 55 48 8D" },
+    { rva = 0x3E88606, bytes = "48 B9 06 CD 3A 54 62 02 74 F6" },
+]
+
+[[action]]
+id = "wanted"
+label = "Wanted level"
+category = "Wanted"
+about = "The player's wanted level (GET_PLAYER_WANTED_LEVEL)."
+kind = "readout"
+reads = [{ from = "wanted_level", type = "i32" }]
+format = "{0}"
+
+[[action]]
+id = "never_wanted"
+label = "Never wanted"
+category = "Wanted"
+about = "No wanted level: the most allowed is 0 and any is cleared, every frame. Off allows 5 again."
+kind = "toggle"
+hold = [
+    { op = "native", rva = 0x3E90B70, args = [0], verify = [
+        { rva = 0x3E90B70, bytes = "56 57 48 83 EC 28 83 79 10 00 48 89 CE 78 27 48" },
+        { rva = 0x3E90BA9, bytes = "48 B9 D3 42 5B D7 E6 91 DC 11" },
+    ] },
+    { op = "native", rva = 0x3E83400, args = ["player_ped"], verify = [
+        { rva = 0x3E83400, bytes = "56 48 83 EC 30 83 79 10 00 48 89 CE 78 4C 48 8D" },
+        { rva = 0x3E8345D, bytes = "48 B9 93 66 B4 B1 59 85 73 6D" },
+    ] },
+]
+off = [{ op = "native", rva = 0x3E90B70, args = [5], verify = [
+    { rva = 0x3E90B70, bytes = "56 57 48 83 EC 28 83 79 10 00 48 89 CE 78 27 48" },
+    { rva = 0x3E90BA9, bytes = "48 B9 D3 42 5B D7 E6 91 DC 11" },
+] }]
+
+[[action]]
+id = "set_wanted"
+label = "Set wanted level"
+category = "Wanted"
+about = "Left and right choose 1 to 5; Enter sets it (SET_PLAYER_WANTED_LEVEL)."
+kind = "slider"
+min = 1
+max = 5
+step = 1
+default = 1
+op = "native"
+rva = 0x3E91DB0
+args = ["player_ped", { type = "i32", from = "slider" }]
+verify = [
+    { rva = 0x3E91DB0, bytes = "56 48 83 EC 30 83 79 10 00 48 89 CE 78 51 48 8D" },
+    { rva = 0x3E91E12, bytes = "48 B9 5F 2C D8 37 5E 7E C9 88" },
+]
+
+[[action]]
+id = "clear_wanted"
+label = "Clear wanted level"
+category = "Wanted"
+about = "Clears the player's wanted level (CLEAR_PLAYER_WANTED_LEVEL)."
+kind = "native"
+rva = 0x3E83400
+args = ["player_ped"]
+verify = [
+    { rva = 0x3E83400, bytes = "56 48 83 EC 30 83 79 10 00 48 89 CE 78 4C 48 8D" },
+    { rva = 0x3E8345D, bytes = "48 B9 93 66 B4 B1 59 85 73 6D" },
+]
+
+# --- Vehicle ------------------------------------------------------------------
+
+[[source]]
+name = "last_vehicle"
+kind = "native"
+rva = 0x4BF5050
+args = ["player_ped", 1]
+ret = 2
+verify = [
+    { rva = 0x4BF5050, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 6A 48" },
+    { rva = 0x4BF50CC, bytes = "48 B9 FE 52 6B 9F 82 57 D1 E5" },
+]
+
+[[action]]
+id = "into_last_vehicle"
+label = "Back into last vehicle"
+category = "Vehicle"
+about = "Puts the player in the driver's seat of the vehicle they last used (SET_PED_INTO_VEHICLE)."
+kind = "native"
+rva = 0x4BF8EA0
+args = ["player_ped", "last_vehicle", -1]
+verify = [
+    { rva = 0x4BF8EA0, bytes = "56 48 83 EC 40 83 79 10 00 48 89 CE 78 62 48 8D" },
+    { rva = 0x4BF8F13, bytes = "48 B9 9D F2 A4 08 C2 F9 E3 61" },
+]
+
+# --- World: time scale --------------------------------------------------------
+# SET_TIME_SCALE asks for a scale; the game uses the least any system asks
+# for, so this slows time down and cannot speed it up.
+
+[[action]]
+id = "time_scale"
+label = "Time scale"
+category = "World"
+about = "Left and right choose; Enter slows the game to it (1 is normal speed)."
+kind = "slider"
+min = 0.1
+max = 1.0
+step = 0.1
+default = 1.0
+op = "native"
+rva = 0x3E91720
+args = ["slider"]
+verify = [
+    { rva = 0x3E91720, bytes = "56 57 48 83 EC 28 83 79 10 00 48 89 CE 78 29 48" },
+    { rva = 0x3E9175B, bytes = "48 B9 9F 50 7D 69 A9 B7 7A AF" },
+]
+
+# --- The player's vehicle, or the player ---------------------------------------
+# GET_VEHICLE_PED_IS_IN (ped, include last): (0, 0) when not in one. What a
+# teleport or noclip moves is the vehicle the player is in (the player moves
+# with it), else the player.
+[[source]]
+name = "current_vehicle"
+kind = "native"
+rva = 0x4BF5050
+args = ["player_ped", 0]
+ret = 2
+missing = "Not in a vehicle"
+verify = [
+    { rva = 0x4BF5050, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 6A 48" },
+    { rva = 0x4BF50CC, bytes = "48 B9 FE 52 6B 9F 82 57 D1 E5" },
+]
+
+[[source]]
+name = "mover"
+kind = "first"
+of = ["current_vehicle", "player_ped"]
+
+[[source]]
+name = "mover_coords"
+kind = "native"
+rva = 0x3C09D00
+args = ["mover", 0]
+ret = 2
+verify = [
+    { rva = 0x3C09D00, bytes = "56 57 53 48 83 EC 40 83 79 10 00 48 89 CE 78 4F" },
+    { rva = 0x3C09D62, bytes = "48 B9 F9 A0 92 57 B2 0B 66 6C" },
+]
+
+# GET_ENTITY_HEADING: radians, 0 to 2 pi (atan2 of the matrix); forward is (-sin, cos).
+[[source]]
+name = "mover_heading"
+kind = "native"
+rva = 0x3C09ED0
+args = ["mover"]
+ret = 1
+verify = [
+    { rva = 0x3C09ED0, bytes = "56 48 83 EC 30 83 79 10 00 48 89 CE 78 5F 48 8D" },
+    { rva = 0x3C09F40, bytes = "48 B9 6A 22 CF 3D F8 AA D0 91" },
+]
+
+# --- Teleport -------------------------------------------------------------------
+# SET_ENTITY_COORDS (entity, position, 0, 1, 1, -1.0) warps an entity (the
+# scripts' own arguments). A far place's ground is not loaded yet, and is not
+# loaded for a player far above it: the player is held frozen 50 m above
+# it until GET_GROUND_Z_FOR_3D_COORD (position, out z, out scratch; a ray from
+# z 1000 down) finds it, then set 1 m above it; ground below 0 is the sea
+# floor, and refused. A waypoint is the GPS
+# destination (IS_WAYPOINT_ACTIVE, GET_WAYPOINT_COORDS: a position, z not
+# to be trusted).
+
+[[source]]
+name = "waypoint_active"
+kind = "native"
+rva = 0x44C0DE0
+ret = 1
+nonzero = false
+verify = [
+    { rva = 0x44C0DE0, bytes = "56 57 48 83 EC 28 83 79 10 00 48 89 CE 78 2C 48" },
+    { rva = 0x44C0E1E, bytes = "48 B9 40 E4 D4 DF 1B A1 54 39" },
+]
+
+[[source]]
+name = "waypoint"
+kind = "native"
+rva = 0x44BE440
+ret = 2
+missing = "No waypoint is set"
+verify = [
+    { rva = 0x44BE440, bytes = "56 57 53 48 83 EC 30 83 79 10 00 48 89 CE 78 37" },
+    { rva = 0x44BE48A, bytes = "48 B9 F8 F2 4C D6 C4 78 08 3C" },
+]
+
+[[action]]
+id = "waypoint_set"
+label = "Waypoint set"
+category = "Teleport"
+about = "Whether a waypoint is set (IS_WAYPOINT_ACTIVE): 1 yes, 0 no."
+kind = "readout"
+reads = [{ from = "waypoint_active", type = "i32" }]
+format = "{0}"
+
+[[action]]
+id = "teleport_waypoint"
+label = "Teleport to waypoint"
+category = "Teleport"
+about = "Takes the player (and the vehicle they are in) to the waypoint set on the map."
+kind = "button"
+ops = [
+    { op = "store", name = "teleport_from", value = "mover_coords" },
+    { op = "native", rva = 0x44C0DE0, args = [], ret = 1, require = true, fail = "No waypoint is set", verify = [
+        { rva = 0x44C0DE0, bytes = "56 57 48 83 EC 28 83 79 10 00 48 89 CE 78 2C 48" },
+        { rva = 0x44C0E1E, bytes = "48 B9 40 E4 D4 DF 1B A1 54 39" },
+    ] },
+    { op = "native", rva = 0x3C08A00, args = ["mover", 1], verify = [
+        { rva = 0x3C08A00, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 39 48" },
+        { rva = 0x3C08A4B, bytes = "48 B9 85 04 61 82 AB 68 4E 29" },
+    ] },
+    { op = "native", rva = 0x3C136D0, args = ["mover", { type = "vec3", x = { from = "waypoint", lane = 0, type = "f32" }, y = { from = "waypoint", lane = 1, type = "f32" }, z = 50.0 }, 0, 1, 1, -1.0], verify = [
+        { rva = 0x3C136D0, bytes = "56 57 48 83 EC 58 83 79 10 00 48 89 CE 78 67 48" },
+        { rva = 0x3C13749, bytes = "48 B9 AE CC 65 DC 7A 5C E2 53" },
+    ] },
+    { op = "wait", frames = 30 },
+    { op = "native", rva = 0x3E85910, args = [{ type = "vec3", x = { from = "waypoint", lane = 0, type = "f32" }, y = { from = "waypoint", lane = 1, type = "f32" }, z = 1000.0 }, "scratch:ground", "scratch:probe"], ret = 1, require = true, retries = 40, every = 15, fail = "The ground there did not load", verify = [
+        { rva = 0x3E85910, bytes = "56 48 83 EC 30 83 79 10 00 48 89 CE 78 2D 48 8B" },
+        { rva = 0x3E8594E, bytes = "48 B9 65 35 D6 D5 54 19 E6 9C" },
+    ] },
+    { op = "native", rva = 0x3E85910, args = [{ type = "vec3", x = { from = "waypoint", lane = 0, type = "f32" }, y = { from = "waypoint", lane = 1, type = "f32" }, z = 1000.0 }, "scratch:ground", "scratch:probe"], ret = 1, require = { of = "scratch:ground", at = [0], type = "u32", mask = 0x80000000, equals = 0 }, fail = "That is in the water", verify = [
+        { rva = 0x3E85910, bytes = "56 48 83 EC 30 83 79 10 00 48 89 CE 78 2D 48 8B" },
+        { rva = 0x3E8594E, bytes = "48 B9 65 35 D6 D5 54 19 E6 9C" },
+    ] },
+    { op = "native", rva = 0x3C136D0, args = ["mover", { type = "vec3", x = { from = "waypoint", lane = 0, type = "f32" }, y = { from = "waypoint", lane = 1, type = "f32" }, z = { from = "scratch:ground", at = [0], type = "f32", add = 1.0 } }, 0, 1, 1, -1.0], verify = [
+        { rva = 0x3C136D0, bytes = "56 57 48 83 EC 58 83 79 10 00 48 89 CE 78 67 48" },
+        { rva = 0x3C13749, bytes = "48 B9 AE CC 65 DC 7A 5C E2 53" },
+    ] },
+    { op = "native", rva = 0x3C08A00, args = ["mover", 0], verify = [
+        { rva = 0x3C08A00, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 39 48" },
+        { rva = 0x3C08A4B, bytes = "48 B9 85 04 61 82 AB 68 4E 29" },
+    ] },
+]
+# A teleport that fails puts the player back where it started, free to move.
+on_fail = [
+    { op = "native", rva = 0x3C136D0, args = ["mover", "stored:teleport_from", 0, 1, 1, -1.0], verify = [
+        { rva = 0x3C136D0, bytes = "56 57 48 83 EC 58 83 79 10 00 48 89 CE 78 67 48" },
+        { rva = 0x3C13749, bytes = "48 B9 AE CC 65 DC 7A 5C E2 53" },
+    ] },
+    { op = "native", rva = 0x3C08A00, args = ["mover", 0], verify = [
+        { rva = 0x3C08A00, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 39 48" },
+        { rva = 0x3C08A4B, bytes = "48 B9 85 04 61 82 AB 68 4E 29" },
+    ] },
+]
+
+[[action]]
+id = "teleport_place"
+label = "Teleport to"
+category = "Teleport"
+about = "Left and right choose a place; Enter takes the player (and their vehicle) there."
+kind = "list"
+items = [
+    { label = "North Vice Ave", values = [-673.0, -101.0] },
+    { label = "Beach hotels", values = [2000.0, 1000.0] },
+    { label = "Grassland", values = [-6000.0, 3000.0] },
+    { label = "Country road", values = [-3000.0, 3000.0] },
+    { label = "Woods by the shore", values = [-6000.0, 6000.0] },
+    { label = "Rocky hills", values = [-3000.0, 6000.0] },
+]
+ops = [
+    { op = "store", name = "teleport_from", value = "mover_coords" },
+    { op = "native", rva = 0x3C08A00, args = ["mover", 1], verify = [
+        { rva = 0x3C08A00, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 39 48" },
+        { rva = 0x3C08A4B, bytes = "48 B9 85 04 61 82 AB 68 4E 29" },
+    ] },
+    { op = "native", rva = 0x3C136D0, args = ["mover", { type = "vec3", x = { from = "pick", slot = 0, type = "f32" }, y = { from = "pick", slot = 1, type = "f32" }, z = 50.0 }, 0, 1, 1, -1.0], verify = [
+        { rva = 0x3C136D0, bytes = "56 57 48 83 EC 58 83 79 10 00 48 89 CE 78 67 48" },
+        { rva = 0x3C13749, bytes = "48 B9 AE CC 65 DC 7A 5C E2 53" },
+    ] },
+    { op = "wait", frames = 30 },
+    { op = "native", rva = 0x3E85910, args = [{ type = "vec3", x = { from = "pick", slot = 0, type = "f32" }, y = { from = "pick", slot = 1, type = "f32" }, z = 1000.0 }, "scratch:ground", "scratch:probe"], ret = 1, require = true, retries = 40, every = 15, fail = "The ground there did not load", verify = [
+        { rva = 0x3E85910, bytes = "56 48 83 EC 30 83 79 10 00 48 89 CE 78 2D 48 8B" },
+        { rva = 0x3E8594E, bytes = "48 B9 65 35 D6 D5 54 19 E6 9C" },
+    ] },
+    { op = "native", rva = 0x3E85910, args = [{ type = "vec3", x = { from = "pick", slot = 0, type = "f32" }, y = { from = "pick", slot = 1, type = "f32" }, z = 1000.0 }, "scratch:ground", "scratch:probe"], ret = 1, require = { of = "scratch:ground", at = [0], type = "u32", mask = 0x80000000, equals = 0 }, fail = "That is in the water", verify = [
+        { rva = 0x3E85910, bytes = "56 48 83 EC 30 83 79 10 00 48 89 CE 78 2D 48 8B" },
+        { rva = 0x3E8594E, bytes = "48 B9 65 35 D6 D5 54 19 E6 9C" },
+    ] },
+    { op = "native", rva = 0x3C136D0, args = ["mover", { type = "vec3", x = { from = "pick", slot = 0, type = "f32" }, y = { from = "pick", slot = 1, type = "f32" }, z = { from = "scratch:ground", at = [0], type = "f32", add = 1.0 } }, 0, 1, 1, -1.0], verify = [
+        { rva = 0x3C136D0, bytes = "56 57 48 83 EC 58 83 79 10 00 48 89 CE 78 67 48" },
+        { rva = 0x3C13749, bytes = "48 B9 AE CC 65 DC 7A 5C E2 53" },
+    ] },
+    { op = "native", rva = 0x3C08A00, args = ["mover", 0], verify = [
+        { rva = 0x3C08A00, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 39 48" },
+        { rva = 0x3C08A4B, bytes = "48 B9 85 04 61 82 AB 68 4E 29" },
+    ] },
+]
+# A teleport that fails puts the player back where it started, free to move.
+on_fail = [
+    { op = "native", rva = 0x3C136D0, args = ["mover", "stored:teleport_from", 0, 1, 1, -1.0], verify = [
+        { rva = 0x3C136D0, bytes = "56 57 48 83 EC 58 83 79 10 00 48 89 CE 78 67 48" },
+        { rva = 0x3C13749, bytes = "48 B9 AE CC 65 DC 7A 5C E2 53" },
+    ] },
+    { op = "native", rva = 0x3C08A00, args = ["mover", 0], verify = [
+        { rva = 0x3C08A00, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 39 48" },
+        { rva = 0x3C08A4B, bytes = "48 B9 85 04 61 82 AB 68 4E 29" },
+    ] },
+]
+
+[[action]]
+id = "save_position"
+label = "Save position"
+category = "Teleport"
+about = "Keeps where the player (or their vehicle) is, for Back to saved position. Kept until larp quits."
+kind = "button"
+ops = [{ op = "store", name = "saved_position", value = "mover_coords" }]
+verify = [
+        { rva = 0x3C09D00, bytes = "56 57 53 48 83 EC 40 83 79 10 00 48 89 CE 78 4F" },
+        { rva = 0x3C09D62, bytes = "48 B9 F9 A0 92 57 B2 0B 66 6C" },
+    ]
+
+[[action]]
+id = "load_position"
+label = "Back to saved position"
+category = "Teleport"
+about = "Takes the player (and their vehicle) back to the saved position."
+kind = "button"
+ops = [{ op = "native", rva = 0x3C136D0, args = ["mover", "stored:saved_position", 0, 1, 1, -1.0], verify = [
+    { rva = 0x3C136D0, bytes = "56 57 48 83 EC 58 83 79 10 00 48 89 CE 78 67 48" },
+    { rva = 0x3C13749, bytes = "48 B9 AE CC 65 DC 7A 5C E2 53" },
+] }]
+
+# --- Vehicle: repair, flip, spawn ---------------------------------------------
+# SET_VEHICLE_FIXED (vehicle) is what the repair cheat calls. A flip warps the
+# vehicle 1 m up and sets its heading again (SET_ENTITY_HEADING rebuilds its
+# rotation from the heading alone: no roll, no pitch).
+
+[[action]]
+id = "repair"
+label = "Repair vehicle"
+category = "Vehicle"
+about = "Repairs the vehicle the player is in: damage, dents and glass (SET_VEHICLE_FIXED)."
+kind = "button"
+ops = [{ op = "native", rva = 0x4A93300, args = ["current_vehicle"], verify = [
+    { rva = 0x4A93300, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 32 48" },
+    { rva = 0x4A93344, bytes = "48 B9 7D ED 7E 86 A9 51 2E 56" },
+] }]
+
+[[action]]
+id = "flip"
+label = "Flip upright"
+category = "Vehicle"
+about = "Puts the vehicle the player is in back on its wheels, 1 m up, facing the same way."
+kind = "button"
+ops = [
+    { op = "native", rva = 0x3C136D0, args = ["current_vehicle", { type = "vec3", x = { from = "vehicle_coords", lane = 0, type = "f32" }, y = { from = "vehicle_coords", lane = 1, type = "f32" }, z = { from = "vehicle_coords", lane = 2, type = "f32", add = 1.0 } }, 0, 1, 1, -1.0], verify = [
+        { rva = 0x3C136D0, bytes = "56 57 48 83 EC 58 83 79 10 00 48 89 CE 78 67 48" },
+        { rva = 0x3C13749, bytes = "48 B9 AE CC 65 DC 7A 5C E2 53" },
+    ] },
+    { op = "native", rva = 0x3C13B80, args = ["current_vehicle", { from = "vehicle_heading", type = "f32" }], verify = [
+        { rva = 0x3C13B80, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 37 48" },
+        { rva = 0x3C13BC9, bytes = "48 B9 F9 63 D4 30 E4 9A 3B BA" },
+    ] },
+]
+
+[[source]]
+name = "vehicle_coords"
+kind = "native"
+rva = 0x3C09D00
+args = ["current_vehicle", 0]
+ret = 2
+verify = [
+    { rva = 0x3C09D00, bytes = "56 57 53 48 83 EC 40 83 79 10 00 48 89 CE 78 4F" },
+    { rva = 0x3C09D62, bytes = "48 B9 F9 A0 92 57 B2 0B 66 6C" },
+]
+
+[[source]]
+name = "vehicle_heading"
+kind = "native"
+rva = 0x3C09ED0
+args = ["current_vehicle"]
+ret = 1
+verify = [
+    { rva = 0x3C09ED0, bytes = "56 48 83 EC 30 83 79 10 00 48 89 CE 78 5F 48 8D" },
+    { rva = 0x3C09F40, bytes = "48 B9 6A 22 CF 3D F8 AA D0 91" },
+]
+
+# Spawning: a model is named by the 64-bit hash of its lower-case name
+# (`text_hash64`); sub_1400BF810 (hash, out index, 0) finds its archetype,
+# whose byte +153 & 7 is 5 for a vehicle. The spawner below stops the game
+# (fatal error 33) when the streaming request it makes for the model fails,
+# so that request is made first here and let go of: sub_1407A0F90 (out
+# request, index, 0x14AAEB6EC, 0, 9, 1, 0, 0), sub_1451E7FF0 (request) true
+# when it holds, sub_1452D56F0 (request) lets go. The vehicle cheats' spawner
+# (sub_143011D30, hash) loads the model and spawns it about 10 m in front of
+# the player, moved to a free spot, letting go of the vehicle it spawned
+# before; when it appears its id is kept at 0x146A93230 (0x1FFFF: none).
+# sub_1402A6520 (entity, out, 2) gives a script handle for it, and
+# SET_PED_INTO_VEHICLE seats the player at the wheel.
+
+[[source]]
+name = "spawned_vehicle"
+kind = "call"
+rva = 0x4DD0BD0
+args = [{ type = "u32", rva = 0x6A93230, at = [0] }]
+type = "ptr"
+missing = "No vehicle was spawned"
+verify = "89 C8 25 FF FF 01 00 3D FF FF 01 00 74 4F BA 11"
+
+[[action]]
+id = "spawn_vehicle"
+label = "Spawn vehicle"
+category = "Vehicle"
+about = "Left and right choose a vehicle; Enter spawns it and puts the player at the wheel."
+kind = "list"
+items = [
+    { label = "Banshee", text = "banshee" },
+    { label = "Comet", text = "comet7" },
+    { label = "Comet Retro", text = "cometretro" },
+    { label = "Elegy", text = "elegy" },
+    { label = "Itali RSX", text = "italirsx" },
+    { label = "Furia", text = "furia" },
+    { label = "Tempesta", text = "tempesta" },
+    { label = "Infernus Classic", text = "infernus2" },
+    { label = "Buffalo", text = "buffalo" },
+    { label = "Sultan", text = "sultan" },
+    { label = "Dubsta", text = "dubsta" },
+    { label = "Baller", text = "baller2" },
+    { label = "Sanchez", text = "sanchez" },
+    { label = "BMX", text = "bmx" },
+    { label = "Seashark", text = "seashark" },
+    { label = "Maverick", text = "maverick" },
+    { label = "Buzzard", text = "buzzard" },
+    { label = "Rhino", text = "rhino" },
+    { label = "Ambulance", text = "ambulance" },
+]
+ops = [
+    { op = "call", rva = 0xBF810, args = ["text_hash64", "scratch:model", 0], require = { at = [153], type = "u8", mask = 7, equals = 5 }, fail = "That is not a vehicle's name", verify = "56 57 55 53 48 85 C9 74 4B 44 8B 15 B4 64 61 07" },
+    { op = "call", rva = 0x7A0F90, args = ["scratch:request", "scratch:model", { type = "ptr", rva = 0xAAEB6EC }, "scratch:none", 9, 1, 0, "scratch:none2"], verify = "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38" },
+    { op = "call", rva = 0x51E7FF0, args = ["scratch:request"], require = true, fail = "The game cannot load that vehicle now", verify = "56 48 83 EC 20 48 89 CE E8 E3 00 12 00 84 C0 74" },
+    { op = "call", rva = 0x52D56F0, args = ["scratch:request"], verify = "56 48 83 EC 20 0F B7 01 A9 FF 3F 00 00 75 06 48" },
+    { op = "call", rva = 0x3011D30, args = ["text_hash64"], verify = "56 48 81 EC E0 07 00 00 C5 F8 29 B4 24 D0 07 00" },
+    { op = "call", rva = 0x4DD0BD0, args = [{ type = "u32", rva = 0x6A93230, at = [0] }], require = true, retries = 60, every = 5, fail = "The vehicle did not appear", verify = "89 C8 25 FF FF 01 00 3D FF FF 01 00 74 4F BA 11" },
+    { op = "call", rva = 0x2A6520, args = ["spawned_vehicle", "scratch:vehicle", 2], verify = "41 56 56 57 53 48 83 EC 38 C5 F8 57 C0 48 89 D6" },
+    { op = "native", rva = 0x4BF8EA0, args = ["player_ped", { from = "scratch:vehicle", at = [0], type = "u64" }, { from = "scratch:vehicle", at = [8], type = "u64" }, -1], verify = [
+        { rva = 0x4BF8EA0, bytes = "56 48 83 EC 40 83 79 10 00 48 89 CE 78 62 48 8D" },
+        { rva = 0x4BF8F13, bytes = "48 B9 9D F2 A4 08 C2 F9 E3 61" },
+    ] },
+]
+# A model the game cannot load now is let go of.
+on_fail = [{ op = "call", rva = 0x52D56F0, args = ["scratch:request"], verify = "56 48 83 EC 20 0F B7 01 A9 FF 3F 00 00 75 06 48" }]
+
+[[action]]
+id = "spawn_named"
+label = "Spawn vehicle by name"
+category = "Vehicle"
+about = "Type a vehicle's model name (sanchez, banshee, ...); Enter spawns it and puts the player at the wheel."
+kind = "text"
+default = "banshee"
+max = 32
+ops = [
+    { op = "call", rva = 0xBF810, args = ["text_hash64", "scratch:model", 0], require = { at = [153], type = "u8", mask = 7, equals = 5 }, fail = "That is not a vehicle's name", verify = "56 57 55 53 48 85 C9 74 4B 44 8B 15 B4 64 61 07" },
+    { op = "call", rva = 0x7A0F90, args = ["scratch:request", "scratch:model", { type = "ptr", rva = 0xAAEB6EC }, "scratch:none", 9, 1, 0, "scratch:none2"], verify = "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 38" },
+    { op = "call", rva = 0x51E7FF0, args = ["scratch:request"], require = true, fail = "The game cannot load that vehicle now", verify = "56 48 83 EC 20 48 89 CE E8 E3 00 12 00 84 C0 74" },
+    { op = "call", rva = 0x52D56F0, args = ["scratch:request"], verify = "56 48 83 EC 20 0F B7 01 A9 FF 3F 00 00 75 06 48" },
+    { op = "call", rva = 0x3011D30, args = ["text_hash64"], verify = "56 48 81 EC E0 07 00 00 C5 F8 29 B4 24 D0 07 00" },
+    { op = "call", rva = 0x4DD0BD0, args = [{ type = "u32", rva = 0x6A93230, at = [0] }], require = true, retries = 60, every = 5, fail = "The vehicle did not appear", verify = "89 C8 25 FF FF 01 00 3D FF FF 01 00 74 4F BA 11" },
+    { op = "call", rva = 0x2A6520, args = ["spawned_vehicle", "scratch:vehicle", 2], verify = "41 56 56 57 53 48 83 EC 38 C5 F8 57 C0 48 89 D6" },
+    { op = "native", rva = 0x4BF8EA0, args = ["player_ped", { from = "scratch:vehicle", at = [0], type = "u64" }, { from = "scratch:vehicle", at = [8], type = "u64" }, -1], verify = [
+        { rva = 0x4BF8EA0, bytes = "56 48 83 EC 40 83 79 10 00 48 89 CE 78 62 48 8D" },
+        { rva = 0x4BF8F13, bytes = "48 B9 9D F2 A4 08 C2 F9 E3 61" },
+    ] },
+]
+# A model the game cannot load now is let go of.
+on_fail = [{ op = "call", rva = 0x52D56F0, args = ["scratch:request"], verify = "56 48 83 EC 20 0F B7 01 A9 FF 3F 00 00 75 06 48" }]
+
+# --- Indestructible vehicle -------------------------------------------------------
+# SET_ENTITY_INVINCIBLE (entity, bool) on the player's vehicle: entity flag 4
+# (sub_14157B6C0), the flag SET_ENTITY_CAN_BE_DAMAGED writes inverted. Set
+# again every frame on the vehicle the player is in, so a vehicle got into or
+# spawned later is covered too; off clears it on the last one. In game it
+# keeps the engine part's health (0x4A87020) and GET_ENTITY_HEALTH at full
+# through two 60 m drops and through the scripts' part-health setters at 0
+# (0x4A94170, 0x4A93100, 0x4A91FD0); without it the engine one (0x4A94170)
+# sets the car on fire and it blows up.
+
+[[action]]
+id = "indestructible_vehicle"
+label = "Indestructible vehicle"
+category = "Vehicle"
+about = "The vehicle the player is in takes no damage and does not burn or blow up (SET_ENTITY_INVINCIBLE, set every frame)."
+kind = "toggle"
+hold = [
+    { op = "native", rva = 0x3C14370, args = ["current_vehicle", 1], verify = [
+        { rva = 0x3C14370, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 39 48" },
+        { rva = 0x3C143BB, bytes = "48 B9 C9 78 3C 5A 47 03 D9 3B" },
+    ] },
+]
+off = [
+    { op = "native", rva = 0x3C14370, args = ["last_vehicle", 0], verify = [
+        { rva = 0x3C14370, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 39 48" },
+        { rva = 0x3C143BB, bytes = "48 B9 C9 78 3C 5A 47 03 D9 3B" },
+    ] },
+]
+[[source]]
+name = "last_vehicle_coords"
+kind = "native"
+rva = 0x3C09D00
+args = ["last_vehicle", 0]
+ret = 2
+verify = [
+    { rva = 0x3C09D00, bytes = "56 57 53 48 83 EC 40 83 79 10 00 48 89 CE 78 4F" },
+    { rva = 0x3C09D62, bytes = "48 B9 F9 A0 92 57 B2 0B 66 6C" },
+]
+
+# --- Noclip -----------------------------------------------------------------------
+# The player's vehicle frozen with collision off, moved every frame by the
+# steering held while the menu is closed (W S forward and back along where the
+# camera looks, A D left and right, E Q up and down, Shift faster; the left
+# stick and the triggers). The camera's matrix is at 0x14A02CF40 (rows right,
+# forward, up; sub_14520BD90 copies it for the camera natives): its forward
+# row's x and y are where it looks. In a vehicle only: the player on foot,
+# moved like this, hangs the game within a second (a worker thread spins
+# forever in the ped task pool, sub_14004C030 from sub_141322550, and the
+# main thread waits on it). Off goes by the last vehicle, so it still frees
+# the car after the player has got out.
+
+[[action]]
+id = "noclip"
+label = "Noclip (in a vehicle)"
+category = "Vehicle"
+about = "Fly the vehicle through anything: W S where the camera looks, A D sideways, E Q up and down, Shift faster (or the left stick and triggers)."
+kind = "toggle"
+on = [
+    { op = "native", rva = 0x3C08A00, args = ["current_vehicle", 1], verify = [
+        { rva = 0x3C08A00, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 39 48" },
+        { rva = 0x3C08A4B, bytes = "48 B9 85 04 61 82 AB 68 4E 29" },
+    ] },
+    { op = "native", rva = 0x3C134D0, args = ["current_vehicle", 0, 1, 0], verify = [
+        { rva = 0x3C134D0, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 49 48" },
+        { rva = 0x3C1352B, bytes = "48 B9 F6 7D 90 09 73 C4 BA F6" },
+    ] },
+]
+hold = [
+    { op = "native", rva = 0x3C136D0, args = ["current_vehicle", { from = "steer", position = "vehicle_coords", facing = [{ type = "f32", rva = 0xA02CF50, at = [0] }, { type = "f32", rva = 0xA02CF54, at = [0] }], speed = 0.5 }, 0, 1, 1, -1.0], verify = [
+        { rva = 0x3C136D0, bytes = "56 57 48 83 EC 58 83 79 10 00 48 89 CE 78 67 48" },
+        { rva = 0x3C13749, bytes = "48 B9 AE CC 65 DC 7A 5C E2 53" },
+    ] },
+]
+off = [
+    { op = "native", rva = 0x3C134D0, args = ["last_vehicle", 1, 0, 0], verify = [
+        { rva = 0x3C134D0, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 49 48" },
+        { rva = 0x3C1352B, bytes = "48 B9 F6 7D 90 09 73 C4 BA F6" },
+    ] },
+    { op = "native", rva = 0x3C08A00, args = ["last_vehicle", 0], verify = [
+        { rva = 0x3C08A00, bytes = "56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 39 48" },
+        { rva = 0x3C08A4B, bytes = "48 B9 85 04 61 82 AB 68 4E 29" },
+    ] },
+    # Set where it is once more: unfrozen alone, it hangs in the air until
+    # something touches it.
+    { op = "native", rva = 0x3C136D0, args = ["last_vehicle", "last_vehicle_coords", 0, 1, 1, -1.0], verify = [
+        { rva = 0x3C136D0, bytes = "56 57 48 83 EC 58 83 79 10 00 48 89 CE 78 67 48" },
+        { rva = 0x3C13749, bytes = "48 B9 AE CC 65 DC 7A 5C E2 53" },
+    ] },
+]

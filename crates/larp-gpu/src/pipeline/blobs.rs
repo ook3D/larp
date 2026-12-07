@@ -15,7 +15,9 @@
 //!
 //! - An entry's name is split into its first two hex digits and the rest.
 //!   Native Windows uses a directory for the adapter, driver and PIX mode,
-//!   or keeps blobs in process if that identity is unavailable.
+//!   and for Windows' own D3D12 runtime in place of the Agility SDK's
+//!   ([`windows_runtime`]), or keeps blobs in process if that identity is
+//!   unavailable.
 //!   Each file has a header of ours (a tag, the blob's length and a hash
 //!   of it), then the host's blob. A file that is short, of another tag or
 //!   whose hash does not match is counted as damaged and taken as absent.
@@ -87,7 +89,8 @@ pub(crate) fn set_windows_identity(identity: Option<WindowsIdentity>) {
 }
 
 enum Scope<'a> {
-    NativeWindows(Option<WindowsIdentity>),
+    /// The device's identity, and [`windows_runtime`].
+    NativeWindows(Option<WindowsIdentity>, Option<&'a str>),
     Wine { pix: bool, vkd3d: Option<&'a str> },
 }
 
@@ -103,12 +106,13 @@ struct Store {
 impl Store {
     fn new(root: &Path, scope: Scope<'_>) -> Self {
         let entries = match scope {
-            Scope::NativeWindows(Some(identity)) => {
+            Scope::NativeWindows(Some(identity), runtime) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
                 let mode = if identity.pix { "pix" } else { "plain" };
-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
+                let runtime = runtime.map(|r| format!("-{r}")).unwrap_or_default();
+                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}{runtime}", identity.driver)))
             }
-            Scope::NativeWindows(None) => None,
+            Scope::NativeWindows(None, _) => None,
             Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
@@ -135,7 +139,7 @@ fn store() -> Option<&'static Store> {
     let native = if crate::host::on_wine() { None } else { Some(WINDOWS_IDENTITY.get()?) };
     Some(STORE.get_or_init(|| {
         let scope = match native {
-            Some(identity) => Scope::NativeWindows(*identity),
+            Some(identity) => Scope::NativeWindows(*identity, windows_runtime()),
             None => {
                 let pix = crate::pix::capturing();
                 let vkd3d = if pix { None } else { vkd3d_host() };
@@ -229,6 +233,56 @@ fn vkd3d_host() -> Option<&'static str> {
         Some(host)
     })
     .as_deref()
+}
+
+/// On native Windows, the D3D12 runtime the entries are kept apart by:
+/// `None` under the Agility SDK's runtime (`D3D12\D3D12Core.dll` beside
+/// larp.exe, file version `1.<sdk>`), whose entries keep the folder they
+/// always had; under Windows' own runtime (larp.exe without that folder, or
+/// `LARP_AGILITY=0`), `os` and its `D3D12Core.dll`'s file version.
+///
+/// Each runtime refuses a cached blob of the other (the blob's first 16
+/// bytes name the runtime that made it), and a refused entry is replaced.
+/// In one folder, runs of a build without `D3D12\` were refused the Agility
+/// runtime's blobs of 1,854 compute pipelines and wrote their own over
+/// them, which the package's larp.exe then refused in turn: it compiled
+/// them anew at the menu, eight a second, and the graphics pipelines it
+/// would have passed over in seconds waited behind them.
+fn windows_runtime() -> Option<&'static str> {
+    static RUNTIME: OnceLock<Option<String>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+            // SAFETY: plain calls; the name is copied out of the buffer.
+            let path = unsafe {
+                let module = GetModuleHandleW(windows::core::w!("D3D12Core.dll")).ok()?;
+                let mut buffer = [0u16; 1024];
+                let len = GetModuleFileNameW(Some(module), &mut buffer) as usize;
+                (len > 0 && len < buffer.len()).then(|| PathBuf::from(String::from_utf16_lossy(&buffer[..len])))?
+            };
+            let version = std::fs::read(&path).ok().and_then(|dll| file_version(&dll));
+            let runtime = match version {
+                Some([1, ..]) | None => None,
+                Some([a, b, c, d]) => Some(format!("os{a}.{b}.{c}.{d}")),
+            };
+            tracing::info!(
+                dll = %path.display(),
+                version = ?version,
+                folder = runtime.as_deref().unwrap_or("the Agility SDK's"),
+                "pipeline blobs: the D3D12 runtime's entries"
+            );
+            runtime
+        })
+        .as_deref()
+}
+
+/// A PE file's version (`VS_FIXEDFILEINFO`'s file version), as its four
+/// parts.
+fn file_version(dll: &[u8]) -> Option<[u16; 4]> {
+    let at = dll.windows(4).position(|w| w == 0xFEEF_04BD_u32.to_le_bytes())?;
+    let word = |at: usize| Some(u32::from_le_bytes(dll.get(at..at + 4)?.try_into().ok()?));
+    let (most, least) = (word(at + 8)?, word(at + 12)?);
+    Some([(most >> 16) as u16, most as u16, (least >> 16) as u16, least as u16])
 }
 
 /// Appends the title's creations the list on disk lacks
