@@ -717,6 +717,67 @@ pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> 
     out
 }
 
+/// Every range in `ranges` (sorted, non-overlapping) without the ranges of
+/// `skip`, in order, in O(R + B log B) instead of cloning and sorting `skip`
+/// once per range.
+fn outside_many(ranges: &[(usize, usize)], mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if skip.is_empty() {
+        return ranges.to_vec();
+    }
+    skip.sort_unstable();
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut bi = 0usize;
+    let mut cover_end = 0usize;
+    for &(lo, hi) in ranges {
+        if lo >= hi {
+            continue;
+        }
+        let mut at = lo.max(cover_end);
+        while bi < skip.len() {
+            let (a, b) = skip[bi];
+            if b <= at {
+                bi += 1;
+                continue;
+            }
+            if a >= hi {
+                break;
+            }
+            if a > at {
+                out.push((at, a));
+            }
+            at = at.max(b);
+            cover_end = cover_end.max(b);
+            if at >= hi {
+                break;
+            }
+            bi += 1;
+        }
+        if at < hi {
+            out.push((at, hi));
+        }
+    }
+    out
+}
+
+/// Removes `[a, e)` from each interval in `parts`, reusing `rest` as scratch.
+#[inline]
+fn subtract_interval(parts: &mut Vec<(usize, usize)>, rest: &mut Vec<(usize, usize)>, a: usize, e: usize) {
+    rest.clear();
+    for &(from, to) in parts.iter() {
+        if e <= from || a >= to {
+            rest.push((from, to));
+            continue;
+        }
+        if from < a {
+            rest.push((from, a));
+        }
+        if e < to {
+            rest.push((e, to));
+        }
+    }
+    std::mem::swap(parts, rest);
+}
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -995,12 +1056,21 @@ const WIDE_JOB: usize = 1 << 20;
 /// The snapshots noted while a submission is prepared
 /// (from, to, bytes), taken by [`take_snapshots`].
 static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+static SNAPS_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// When a submission's refreshes are done and before its lists go to the
 /// card: takes the snapshots [`Shadow::writing`] noted.
 pub(crate) fn take_snapshots() {
     let _zone = larp_tracy::zone!("snapshots of ranges shaders may write");
-    let snaps = std::mem::take(&mut *SNAPS.lock().unwrap_or_else(|e| e.into_inner()));
+    if SNAPS_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let snaps = {
+        let mut guard = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let snaps = std::mem::take(&mut *guard);
+        SNAPS_LEN.store(0, Ordering::Release);
+        snaps
+    };
     if snaps.is_empty() {
         return;
     }
@@ -2331,57 +2401,68 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
-        for &(a, e) in pending.iter() {
-            // (Most declared ranges lie elsewhere in the copy. A closed
-            // range has no bytes in the snapshot.)
-            if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
-                continue;
-            }
-            let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
-                    continue;
-                }
-                if from < a {
-                    rest.push((from, a));
-                }
-                if e < to {
-                    rest.push((e, to));
-                }
-            }
-            parts = rest;
+        thread_local! {
+            static WRITING_SCRATCH: std::cell::RefCell<(Vec<(usize, usize)>, Vec<(usize, usize)>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
         }
-        pending.push(range);
-        let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
-        BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
-        if self.mapped {
-            mapped_read(0, taken);
-        }
-        let total = self.len as usize;
-        let mut before = locked(&self.before, 4);
-        #[cfg(feature = "diagnostics")]
-        let made = std::time::Instant::now();
-        let snapshot = before.get_or_insert_with(|| {
+        WRITING_SCRATCH.with(|cell| {
+            let (parts, rest) = &mut *cell.borrow_mut();
+            parts.clear();
+            let initial = self.inside(address, len);
+            if initial.0 < initial.1 {
+                parts.push(initial);
+                for &(a, e) in pending.iter() {
+                    // (Most declared ranges lie elsewhere in the copy. A closed
+                    // range has no bytes in the snapshot.)
+                    if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
+                        continue;
+                    }
+                    let (a, e) = self.inside(a, e - a);
+                    subtract_interval(parts, rest, a, e);
+                    if parts.is_empty() {
+                        break;
+                    }
+                }
+            }
+            pending.push(range);
+            let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
+            if taken == 0 {
+                return;
+            }
+            BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
+            if self.mapped {
+                mapped_read(0, taken);
+            }
+            let total = self.len as usize;
+            let mut before = locked(&self.before, 4);
             #[cfg(feature = "diagnostics")]
-            SNAP_STATS[6].fetch_add(1, Ordering::Relaxed);
-            pooled(total)
+            let made = std::time::Instant::now();
+            let snapshot = before.get_or_insert_with(|| {
+                #[cfg(feature = "diagnostics")]
+                SNAP_STATS[6].fetch_add(1, Ordering::Relaxed);
+                pooled(total)
+            });
+            #[cfg(feature = "diagnostics")]
+            SNAP_STATS[7].fetch_add(made.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let at = snapshot.as_mut_ptr() as usize;
+            // Noted, and taken with the submission's other snapshots when its
+            // refreshes are done (`take_snapshots`): the range is declared from
+            // here on, so nothing changes its bytes before then. The snapshot's
+            // memory stays where it is until the range is done with
+            // (`copy_back_done`).
+            #[cfg(feature = "diagnostics")]
+            SNAP_STATS[10].fetch_add(taken as u64, Ordering::Relaxed);
+            let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
+            let data = self.data as usize;
+            snaps.extend(
+                parts
+                    .iter()
+                    .copied()
+                    .filter(|&(from, to)| from < to)
+                    .map(|(from, to)| (data + from, at + from, to - from)),
+            );
+            SNAPS_LEN.store(snaps.len(), Ordering::Release);
         });
-        #[cfg(feature = "diagnostics")]
-        SNAP_STATS[7].fetch_add(made.elapsed().as_micros() as u64, Ordering::Relaxed);
-        let at = snapshot.as_mut_ptr() as usize;
-        // Noted, and taken with the submission's other snapshots when its
-        // refreshes are done (`take_snapshots`): the range is declared from
-        // here on, so nothing changes its bytes before then. The snapshot's
-        // memory stays where it is until the range is done with
-        // (`copy_back_done`).
-        #[cfg(feature = "diagnostics")]
-        SNAP_STATS[10].fetch_add(taken as u64, Ordering::Relaxed);
-        let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
-        let data = self.data as usize;
-        snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, at + from, to - from)));
     }
 
     /// After the submission ran: copies the bytes its shaders wrote back
@@ -2564,7 +2645,7 @@ impl Shadow {
             // Parts noted for the snapshot and not yet taken: none, if
             // nothing declared is released early (the lock order is
             // `pending`, `before`, `SNAPS`, as in `writing`).
-            {
+            if SNAPS_LEN.load(Ordering::Acquire) != 0 {
                 let (lo, hi) = (bytes.as_ptr() as usize, bytes.as_ptr() as usize + bytes.capacity());
                 let snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
                 let noted = snaps.iter().filter(|&&(_, to, _)| to >= lo && to < hi).count();
@@ -2782,56 +2863,57 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
+        let busy: Vec<(usize, usize)> = {
+            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_empty() {
+                Vec::new()
+            } else {
+                pending
+                    .iter()
+                    .copied()
+                    .filter(|&(a, e)| a < to && e > from)
+                    .collect()
+            }
+        };
+        let had_busy = !busy.is_empty();
+        let single = [(from, to)];
+        let computed_gaps;
+        let gaps: &[(usize, usize)] = if had_busy {
+            computed_gaps = outside(from, to, busy);
+            &computed_gaps
+        } else {
+            &single
+        };
         // Diagnostics: the bytes left alone under shader writes
         // (`crate::askwhy`).
         #[cfg(feature = "diagnostics")]
-        if !busy.is_empty() && crate::askwhy::on() {
-            let left: usize = outside(from, to, busy.clone()).iter().map(|r| r.1 - r.0).sum();
+        if had_busy && crate::askwhy::on() {
+            let left: usize = gaps.iter().map(|r| r.1 - r.0).sum();
             crate::askwhy::busy(to - from - left);
         }
         // Diagnostics: the write-combined heap's bytes asked about, by
         // class (`crate::wcheap`).
         #[cfg(feature = "diagnostics")]
         if crate::regions::meets_wc_heap(from, to - from) {
-            crate::wcheap::refresh(&self.held, &outside(from, to, busy.clone()));
+            crate::wcheap::refresh(&self.held, gaps);
         }
         // Final ranges there (`crate::finals`): taken once per generation,
         // never asked about; the rest as below.
         if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
+            if let Some(bytes) = self.update_final(gaps) {
                 return bytes;
             }
         }
-        if !busy.is_empty() {
+        if had_busy {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
             // gaps whole cost ~1 s per frame).
-            busy.sort_unstable();
-            let mut gaps = Vec::new();
-            let mut at = from;
-            for (a, e) in busy {
-                if a > at {
-                    gaps.push((at, a));
-                }
-                at = at.max(e);
-            }
-            if at < to {
-                gaps.push((at, to));
-            }
             #[cfg(feature = "diagnostics")]
             {
                 GAPS[0].fetch_add(1, Ordering::Relaxed);
                 GAPS[1].fetch_add(gaps.len() as u64, Ordering::Relaxed);
             }
-            return gaps.into_iter().map(|(a, e)| self.update_free(a, e)).sum();
+            return gaps.iter().map(|&(a, e)| self.update_free(a, e)).sum();
         }
         self.update_free(from, to)
     }
@@ -3095,7 +3177,7 @@ impl Shadow {
             return (0, 0, 0);
         };
         let busy = self.busy(from, to);
-        let free: Vec<(usize, usize)> = ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
+        let free = outside_many(&ranges, busy);
         let mut copied = 0;
         for &(lo, hi) in &free {
             // Final ranges there (`crate::finals`): taken once per
@@ -5205,5 +5287,98 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+#[cfg(test)]
+mod outside_many_tests {
+    use super::{joined, outside, outside_many, subtract_interval};
+
+    #[test]
+    fn outside_many_matches_reference_across_random_intervals() {
+        let mut seed = 0x5EED_CAFE_1234_5678u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+
+        for _ in 0..2_000 {
+            let n_ranges = next() % 12;
+            let raw_ranges: Vec<(usize, usize)> = (0..n_ranges)
+                .map(|_| {
+                    let a = next() % 200;
+                    let len = 1 + (next() % 40);
+                    (a, a + len)
+                })
+                .collect();
+            let ranges = joined(raw_ranges);
+
+            let n_skip = next() % 16;
+            let skip: Vec<(usize, usize)> = (0..n_skip)
+                .map(|_| {
+                    let a = next() % 220;
+                    let len = 1 + (next() % 50);
+                    (a, a + len)
+                })
+                .collect();
+
+            let expected: Vec<(usize, usize)> =
+                ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, skip.clone())).collect();
+            let got = outside_many(&ranges, skip);
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn subtract_interval_splits_clips_and_empties() {
+        let mut parts = vec![(0, 100)];
+        let mut rest = Vec::new();
+        subtract_interval(&mut parts, &mut rest, 20, 40);
+        assert_eq!(parts, vec![(0, 20), (40, 100)]);
+        subtract_interval(&mut parts, &mut rest, 10, 50);
+        assert_eq!(parts, vec![(0, 10), (50, 100)]);
+        subtract_interval(&mut parts, &mut rest, 0, 100);
+        assert!(parts.is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_outside_many_vs_repeated_outside() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let ranges: Vec<(usize, usize)> = (0..256).map(|i| (i * 1000, i * 1000 + 600)).collect();
+        let busy: Vec<(usize, usize)> = (0..512)
+            .map(|i| {
+                let a = ((i * 197) % 256) * 1000 + 200;
+                (a, a + 250)
+            })
+            .collect();
+        const RUNS: usize = 200;
+
+        let t0 = Instant::now();
+        let mut sum_old = 0usize;
+        for _ in 0..RUNS {
+            let free: Vec<(usize, usize)> =
+                ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
+            sum_old = sum_old.wrapping_add(free.len());
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        black_box(sum_old);
+
+        let t0 = Instant::now();
+        let mut sum_new = 0usize;
+        for _ in 0..RUNS {
+            let free = outside_many(&ranges, busy.clone());
+            sum_new = sum_new.wrapping_add(free.len());
+        }
+        let new_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        black_box(sum_new);
+        assert_eq!(sum_old, sum_new);
+
+        eprintln!(
+            "take_exact outside ({RUNS}x, 256 ranges x 512 busy): repeated clone+sort {old_ms:.2} ms -> outside_many {new_ms:.2} ms ({:.1}x)",
+            old_ms / new_ms.max(0.001)
+        );
     }
 }
