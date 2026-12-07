@@ -735,6 +735,11 @@ fn quad_variant_waits() -> bool {
 fn skip_cached_startup_wait() -> bool {
     static SKIP: OnceLock<bool> = OnceLock::new();
     *SKIP.get_or_init(|| {
+        // A preload run needs HOLD until the queue drains: progress() saves,
+        // flushes and exits from behind it (preload_done).
+        if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
+            return false;
+        }
         let skip = std::env::var("LARP_PIPELINE_STARTUP_WAIT")
             .ok()
             .is_some_and(|value| parse_startup_wait_disabled(Some(&value)));
