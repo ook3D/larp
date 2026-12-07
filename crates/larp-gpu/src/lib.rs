@@ -129,6 +129,7 @@ mod tile_spans;
 pub mod tablefill;
 mod vmcalls;
 mod watch;
+mod watch_reset;
 pub mod wcheap;
 pub mod wcdemand;
 #[cfg(feature = "diagnostics")]

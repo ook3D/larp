@@ -1,7 +1,9 @@
 //! Which title memory the title wrote since a host copy took it (decision
 //! 0007, "Copies of title memory"). The runtime reserves title GPU memory
 //! with write watching (`larp-hle` xmem), so the kernel keeps a dirty bit
-//! per 4 KiB page; asking for a range's written pages also clears them. Host
+//! per 4 KiB page; asking for a range's written pages also clears them. With
+//! `LARP_WATCH_NO_RESET=1` the asking clears nothing instead, and only the
+//! pages the kernel names are cleared (`crate::watch_reset`). Host
 //! copies of the same memory can overlap (nested buffers, textures in
 //! buffers), so what one asks is kept here for the others: a journal of
 //! each page's last write, numbered by the asking.
@@ -369,7 +371,9 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
 fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     let _zone = larp_tracy::zone!("write watch: GetWriteWatch over the asked run");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
-    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    // 1 today: the answer re-arms the watch across the whole asked range.
+    // `crate::watch_reset` asks without the flag and clears only what is named.
+    let flag = crate::watch_reset::ask_flag();
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
     let mut granularity = 0;
@@ -379,7 +383,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     let failed = crate::vmcalls::timed(
         || unsafe {
             GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
+                flag,
                 (first * PAGE) as *const _,
                 (last - first) * PAGE,
                 j.found.as_mut_ptr().cast(),
@@ -411,6 +415,12 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
             written.insert(page, now);
         }
     }
+    // With the switch on, the pages the kernel named are cleared here: before any
+    // copy of them is taken, so a write after this asking is in that copy or found
+    // by the next one. Pages it did not name stay watched, as they are today.
+    if flag == 0 {
+        crate::watch_reset::reset_found(found, count.min(found.len()), granularity as usize);
+    }
     true
 }
 
@@ -434,7 +444,9 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
-    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    // 1 today: the answer re-arms the watch across the whole asked range.
+    // `crate::watch_reset` asks without the flag and clears only what is named.
+    let flag = crate::watch_reset::ask_flag();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Fast read-only path: when asked ahead for the submission, parallel
     // refresh threads share the journal without serializing on a mutex.
@@ -476,7 +488,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     let failed = view || crate::vmcalls::timed(
         || unsafe {
             GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
+                flag,
                 (first * PAGE) as *const _,
                 (last - first) * PAGE,
                 j.found.as_mut_ptr().cast(),
@@ -519,6 +531,12 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
             last_page = page;
             written.insert(page, now);
         }
+    }
+    // As in `ask_kernel`: with the switch on, only the pages the kernel named are
+    // cleared. A failing asking names nothing (its `count` is 0) and guards the
+    // range instead, so nothing is cleared for it.
+    if flag == 0 && !failed {
+        crate::watch_reset::reset_found(found, count.min(found.len()), granularity as usize);
     }
     for page in guarded {
         written.insert(page, now);
