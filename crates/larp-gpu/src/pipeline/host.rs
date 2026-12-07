@@ -688,9 +688,6 @@ impl HostPipeline {
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
-        // For the report when the host device is removed: what this thread
-        // has on disk from here on.
-        super::blobs::label(format!("{shaders:?}"));
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -905,6 +902,7 @@ impl HostPipeline {
                 ..Default::default()
             };
             let name = super::blobs::name("compute", &root_blob, &[dxil(0)], "");
+            super::blobs::label(format!("{shaders:?}"));
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -973,6 +971,10 @@ impl HostPipeline {
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+            if super::blobs::pass_over_if_on_disk(&name) {
+                return None;
+            }
+            super::blobs::label(format!("{shaders:?}"));
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -1019,6 +1021,17 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
         }
+        // A pipeline with the geometry stage has a name of its own on
+        // disk; the others keep theirs.
+        let name = |gs: Option<&Vec<u8>>| match gs {
+            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
+            None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
+        };
+        let initial_name = name(rect_gs.as_ref());
+        if super::blobs::pass_over_if_on_disk(&initial_name) {
+            return None;
+        }
+        super::blobs::label(format!("{shaders:?}"));
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -1051,12 +1064,6 @@ impl HostPipeline {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        // A pipeline with the geometry stage has a name of its own on
-        // disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
-            None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
-        };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
@@ -1077,10 +1084,12 @@ impl HostPipeline {
         let made = with_rect_fallback(
             rect_gs.is_some(),
             |with_gs| {
-                if !with_gs {
+                if with_gs == rect_gs.is_some() {
+                    make(&desc, &initial_name)
+                } else {
                     desc.GS = D3D12_SHADER_BYTECODE::default();
+                    make(&desc, &name(None))
                 }
-                make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
             },
             super::blobs::passed_over,
             || {
