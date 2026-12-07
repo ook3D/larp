@@ -53,6 +53,15 @@ const ZERO_BUDGET: u64 = 1 << 30;
 /// The answers a remembered region gives before it is forgotten, so that a
 /// region freed or protected meanwhile does not stay writable for long.
 const REGION_USES: u32 = 4096;
+/// The writable regions each thread remembers, avoiding `VirtualQuery`
+/// cache thrashing.
+const REGION_SLOTS: usize = 16;
+/// Cached decoded instructions per thread, avoiding repeated `iced_x86` decoding at hot RIPs.
+#[cfg(any(windows, test))]
+const DECODED_SLOTS: usize = 16;
+/// Maximum byte signature cached per decoded RIP (covers single instructions and zeroing loops).
+#[cfg(any(windows, test))]
+const CACHE_SIG_BYTES: usize = 32;
 /// The lengths a `clwb` with a memory operand can have.
 const CLWB_LEN: std::ops::RangeInclusive<u64> = 4..=15;
 /// The bytes left in the faulting instruction's page from which the caller
@@ -398,14 +407,14 @@ fn zero_loop_run(rax: u64, limit: u64, max: u64) -> Run {
 #[derive(Debug, Clone, Copy)]
 struct Regions {
     /// Start, end, answers left (0: the slot is empty).
-    slots: [(u64, u64, u32); 4],
+    slots: [(u64, u64, u32); REGION_SLOTS],
     /// The slot the next region takes.
     next: usize,
 }
 
 impl Regions {
     const EMPTY: Regions = Regions {
-        slots: [(0, 0, 0); 4],
+        slots: [(0, 0, 0); REGION_SLOTS],
         next: 0,
     };
 
@@ -464,10 +473,129 @@ impl Answers {
     }
 }
 
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy)]
+struct CachedDecoded {
+    rip: u64,
+    sig_len: u8,
+    sig: [u8; CACHE_SIG_BYTES],
+    decoded: Decoded,
+}
+
+#[cfg(any(windows, test))]
+impl CachedDecoded {
+    const EMPTY: Self = Self {
+        rip: 0,
+        sig_len: 0,
+        sig: [0; CACHE_SIG_BYTES],
+        decoded: Decoded {
+            op: None,
+            next: 0,
+            short: false,
+        },
+    };
+}
+
+/// Per-thread decoded instruction cache keyed by `(rip, instruction/loop bytes)`.
+///
+/// Skipping `iced_x86::Decoder` on repeated faults at hot RIPs avoids full decoding overhead,
+/// while borrowing `DECODED_CACHE`, `REGIONS`, and `ANSWERS` via `RefCell` updates slots in
+/// place instead of copying whole tables through `Cell::get`/`set` on every exception.
+#[cfg(any(windows, test))]
+struct DecodedCache {
+    slots: [CachedDecoded; DECODED_SLOTS],
+    next: usize,
+}
+
+#[cfg(any(windows, test))]
+impl DecodedCache {
+    const EMPTY: Self = Self {
+        slots: [CachedDecoded::EMPTY; DECODED_SLOTS],
+        next: 0,
+    };
+
+    /// `Clzero` depends on trailing bytes checked by `zero_loop()` (up to 60 bytes, which can
+    /// exceed `CACHE_SIG_BYTES` or cross pages), `Clwb`/`Replaced` are self-patched in place,
+    /// and `short` results truncated at an unreadable page edge must not stick if readable later.
+    fn is_cacheable(decoded: Decoded) -> bool {
+        !decoded.short
+            && decoded
+                .op
+                .is_some_and(|op| !matches!(op, Op::Clzero { .. } | Op::Clwb { .. } | Op::Replaced))
+    }
+
+    fn sig_len(&self, rip: u64) -> Option<usize> {
+        self.slots
+            .iter()
+            .find(|slot| slot.sig_len != 0 && slot.rip == rip)
+            .map(|slot| slot.sig_len as usize)
+    }
+
+    fn lookup(&self, rip: u64, bytes: &[u8]) -> Option<Decoded> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| slot.sig_len != 0 && slot.rip == rip)?;
+        let len = slot.sig_len as usize;
+        let sig = slot.sig.get(..len)?;
+        (bytes.get(..len) == Some(sig)).then_some(slot.decoded)
+    }
+
+    fn invalidate(&mut self, rip: u64) {
+        if let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.sig_len != 0 && slot.rip == rip)
+        {
+            slot.sig_len = 0;
+        }
+    }
+
+    fn insert(&mut self, rip: u64, bytes: &[u8], decoded: Decoded) {
+        if !Self::is_cacheable(decoded) {
+            self.invalidate(rip);
+            return;
+        }
+        let Some(sig_len) = decoded
+            .next
+            .checked_sub(rip)
+            .and_then(|span| usize::try_from(span).ok())
+        else {
+            self.invalidate(rip);
+            return;
+        };
+        if sig_len == 0 || sig_len > CACHE_SIG_BYTES {
+            self.invalidate(rip);
+            return;
+        }
+        let Some(sig_bytes) = bytes.get(..sig_len) else {
+            self.invalidate(rip);
+            return;
+        };
+        let existing = self
+            .slots
+            .iter()
+            .position(|slot| slot.sig_len != 0 && slot.rip == rip);
+        let idx = existing
+            .or_else(|| self.slots.iter().position(|slot| slot.sig_len == 0))
+            .unwrap_or(self.next % DECODED_SLOTS);
+        if let Some(slot) = self.slots.get_mut(idx) {
+            slot.rip = rip;
+            slot.sig_len = sig_len as u8;
+            slot.sig[..sig_len].copy_from_slice(sig_bytes);
+            slot.decoded = decoded;
+            if existing.is_none() {
+                self.next = (idx + 1) % DECODED_SLOTS;
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 thread_local! {
-    static REGIONS: std::cell::Cell<Regions> = const { std::cell::Cell::new(Regions::EMPTY) };
-    static ANSWERS: std::cell::Cell<Answers> = const { std::cell::Cell::new(Answers::EMPTY) };
+    static REGIONS: std::cell::RefCell<Regions> = const { std::cell::RefCell::new(Regions::EMPTY) };
+    static ANSWERS: std::cell::RefCell<Answers> = const { std::cell::RefCell::new(Answers::EMPTY) };
+    static DECODED_CACHE: std::cell::RefCell<DecodedCache> = const { std::cell::RefCell::new(DecodedCache::EMPTY) };
 }
 
 /// Exceptions handled (diagnostics).
@@ -502,20 +630,57 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // SAFETY: `room` bytes from `Rip` stay inside its page, which the
     // processor fetched the instruction from.
     unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), room) };
-    let mut decoded = classify(bytes.get(..room).unwrap_or(&[]), rip);
-    if decoded.short && room < WINDOW && next_page_readable(rip) {
-        // SAFETY: the rest of the window lies in the page after `Rip`'s,
-        // which Windows said is readable.
-        unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
-        decoded = classify(&bytes, rip);
-    }
+    let mut avail = room;
+    let cached = DECODED_CACHE
+        .try_with(|cache| {
+            let cache = cache.try_borrow().ok()?;
+            if let Some(decoded) = cache.lookup(rip, &bytes[..avail]) {
+                return Some(decoded);
+            }
+            if avail < WINDOW
+                && cache.sig_len(rip).is_some_and(|len| len > avail)
+                && next_page_readable(rip)
+            {
+                // SAFETY: the rest of the window lies in the page after `Rip`'s,
+                // which Windows said is readable.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW);
+                }
+                avail = WINDOW;
+                return cache.lookup(rip, &bytes[..avail]);
+            }
+            None
+        })
+        .ok()
+        .flatten();
+    let decoded = match cached {
+        Some(decoded) => decoded,
+        None => {
+            let mut decoded = classify(bytes.get(..avail).unwrap_or(&[]), rip);
+            if decoded.short && avail < WINDOW && next_page_readable(rip) {
+                // SAFETY: the rest of the window lies in the page after `Rip`'s,
+                // which Windows said is readable.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW);
+                }
+                avail = WINDOW;
+                decoded = classify(&bytes, rip);
+            }
+            let _ = DECODED_CACHE.try_with(|cache| {
+                if let Ok(mut cache) = cache.try_borrow_mut() {
+                    cache.insert(rip, &bytes[..avail], decoded);
+                }
+            });
+            decoded
+        }
+    };
     let Some(op) = decoded.op else { return 0 };
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
     }
     let (name, bit) = op.kind();
-    if LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
+    if LOGGED.load(Relaxed) & bit == 0 && LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
         tracing::debug!(
             at = format_args!("{rip:#x}"),
             "console instruction: emulating {name}"
@@ -720,12 +885,7 @@ fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
 /// thread remembers no such region.
 #[cfg(windows)]
 fn writable_end(at: u64) -> Option<u64> {
-    let remembered = REGIONS.try_with(|r| {
-        let mut regions = r.get();
-        let end = regions.find(at);
-        r.set(regions);
-        end
-    });
+    let remembered = REGIONS.try_with(|r| r.try_borrow_mut().ok()?.find(at));
     if let Ok(Some(end)) = remembered {
         return Some(end);
     }
@@ -738,9 +898,9 @@ fn writable_end(at: u64) -> Option<u64> {
     let start = info.BaseAddress as u64;
     let end = start.saturating_add(info.RegionSize as u64);
     let _ = REGIONS.try_with(|r| {
-        let mut regions = r.get();
-        regions.remember(start, end);
-        r.set(regions);
+        if let Ok(mut regions) = r.try_borrow_mut() {
+            regions.remember(start, end);
+        }
     });
     Some(end)
 }
@@ -749,7 +909,7 @@ fn writable_end(at: u64) -> Option<u64> {
 /// address and thread.
 #[cfg(windows)]
 fn next_page_readable(rip: u64) -> bool {
-    if let Ok(Some(readable)) = ANSWERS.try_with(|a| a.get().get(rip)) {
+    if let Ok(Some(readable)) = ANSWERS.try_with(|a| a.try_borrow().ok()?.get(rip)) {
         return readable;
     }
     let page = (rip & !(PAGE - 1)).wrapping_add(PAGE);
@@ -767,9 +927,9 @@ fn next_page_readable(rip: u64) -> bool {
             && readable.contains(&(info.Protect & 0xff))
     });
     let _ = ANSWERS.try_with(|a| {
-        let mut answers = a.get();
-        answers.put(rip, readable);
-        a.set(answers);
+        if let Ok(mut answers) = a.try_borrow_mut() {
+            answers.put(rip, readable);
+        }
     });
     readable
 }
@@ -818,4 +978,184 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     };
     REPLACING.store(false, std::sync::atomic::Ordering::Release);
     replaced
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RDPRU: [u8; 3] = [0x0f, 0x01, 0xfd];
+    const MWAITX: [u8; 3] = [0x0f, 0x01, 0xfb];
+    // clzero; add rax, 0x40; cmp rax, rcx; jb -12
+    const ZERO_LOOP: [u8; 12] = [
+        0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xc8, 0x72, 0xf4,
+    ];
+
+    #[test]
+    fn decoded_cache_matches_signature_and_rejects_modified_bytes() {
+        let mut cache = DecodedCache::EMPTY;
+        let rip = 0x1000;
+        let decoded = classify(&RDPRU, rip);
+        assert_eq!(decoded.op, Some(Op::Rdpru));
+        assert!(!decoded.short);
+        cache.insert(rip, &RDPRU, decoded);
+
+        assert_eq!(cache.lookup(rip, &RDPRU), Some(decoded));
+        let mut with_tail = [0x90u8; 8];
+        with_tail[..RDPRU.len()].copy_from_slice(&RDPRU);
+        assert_eq!(cache.lookup(rip, &with_tail), Some(decoded));
+
+        // Short slice, modified byte at same RIP, and different RIP must miss.
+        assert_eq!(cache.lookup(rip, &RDPRU[..2]), None);
+        assert_eq!(cache.lookup(rip, &MWAITX), None);
+        assert_eq!(cache.lookup(rip, &[0xeb, 0x01, 0xfd]), None);
+        assert_eq!(cache.lookup(0x2000, &RDPRU), None);
+
+        // In-place replacement updates the slot; uncacheable ops invalidate it.
+        let mwaitx_decoded = classify(&MWAITX, rip);
+        assert_eq!(mwaitx_decoded.op, Some(Op::Mwaitx));
+        cache.insert(rip, &MWAITX, mwaitx_decoded);
+        assert_eq!(cache.lookup(rip, &MWAITX), Some(mwaitx_decoded));
+        assert_eq!(cache.lookup(rip, &RDPRU), None);
+
+        let clwb_bytes = [0x66, 0x0f, 0xae, 0x30]; // clwb [rax]
+        let clwb_decoded = classify(&clwb_bytes, rip);
+        assert_eq!(clwb_decoded.op, Some(Op::Clwb { plain: true }));
+        cache.insert(rip, &clwb_bytes, clwb_decoded);
+        assert_eq!(cache.lookup(rip, &clwb_bytes), None);
+        assert_eq!(cache.lookup(rip, &MWAITX), None);
+    }
+
+    #[test]
+    fn decoded_cache_excludes_clzero_so_tail_mutation_becomes_zero_loop() {
+        let mut cache = DecodedCache::EMPTY;
+        let rip = 0x2000;
+        let non_loop = [0x0f, 0x01, 0xfc, 0x90];
+        let clzero_decoded = classify(&non_loop, rip);
+        assert_eq!(clzero_decoded.op, Some(Op::Clzero { addr32: false }));
+        assert!(!clzero_decoded.short);
+        cache.insert(rip, &non_loop, clzero_decoded);
+        assert_eq!(cache.lookup(rip, &non_loop), None);
+
+        // Mutating only the tail after `clzero` into a ZeroLoop must not hit stale Clzero.
+        assert_eq!(cache.lookup(rip, &ZERO_LOOP), None);
+        let loop_decoded = classify(&ZERO_LOOP, rip);
+        assert_eq!(loop_decoded.op, Some(Op::ZeroLoop { limit: 1 }));
+        assert_eq!(loop_decoded.next, rip + ZERO_LOOP.len() as u64);
+        assert!(!loop_decoded.short);
+        cache.insert(rip, &ZERO_LOOP, loop_decoded);
+        assert_eq!(cache.lookup(rip, &ZERO_LOOP), Some(loop_decoded));
+
+        let clzerod = [0x67, 0x0f, 0x01, 0xfc];
+        let clzerod_decoded = classify(&clzerod, 0x2400);
+        assert_eq!(clzerod_decoded.op, Some(Op::Clzero { addr32: true }));
+        cache.insert(0x2400, &clzerod, clzerod_decoded);
+        assert_eq!(cache.lookup(0x2400, &clzerod), None);
+    }
+
+    #[test]
+    fn decoded_cache_skips_short_decodes_at_page_boundary() {
+        let mut cache = DecodedCache::EMPTY;
+        let rip = 0x1ff8; // 8 bytes before 0x2000 page boundary
+
+        // Unreadable next page yields `short == true` and must never be cached.
+        let short_loop = classify(&ZERO_LOOP[..8], rip);
+        assert!(short_loop.short);
+        cache.insert(rip, &ZERO_LOOP[..8], short_loop);
+        assert_eq!(cache.lookup(rip, &ZERO_LOOP[..8]), None);
+        assert_eq!(cache.lookup(rip, &ZERO_LOOP), None);
+        assert_eq!(cache.sig_len(rip), None);
+
+        // Even an otherwise cacheable op must be skipped when `decoded.short` is true.
+        let mut short_rdpru = classify(&RDPRU, rip);
+        short_rdpru.short = true;
+        cache.insert(rip, &RDPRU, short_rdpru);
+        assert_eq!(cache.lookup(rip, &RDPRU), None);
+        assert_eq!(cache.sig_len(rip), None);
+
+        // Once the next page is readable and the full loop decodes cleanly, it caches.
+        let full_loop = classify(&ZERO_LOOP, rip);
+        assert!(!full_loop.short);
+        assert_eq!(full_loop.op, Some(Op::ZeroLoop { limit: 1 }));
+        cache.insert(rip, &ZERO_LOOP, full_loop);
+        assert_eq!(cache.sig_len(rip), Some(ZERO_LOOP.len()));
+        assert_eq!(cache.lookup(rip, &ZERO_LOOP[..8]), None);
+        assert_eq!(cache.lookup(rip, &ZERO_LOOP), Some(full_loop));
+    }
+
+    #[test]
+    fn decoded_cache_caches_zero_loop_and_rejects_modified_tail() {
+        let mut cache = DecodedCache::EMPTY;
+        let rip = 0x3000;
+        let loop_decoded = classify(&ZERO_LOOP, rip);
+        assert_eq!(loop_decoded.op, Some(Op::ZeroLoop { limit: 1 }));
+        assert_eq!(loop_decoded.next, rip + ZERO_LOOP.len() as u64);
+        cache.insert(rip, &ZERO_LOOP, loop_decoded);
+        assert_eq!(cache.lookup(rip, &ZERO_LOOP), Some(loop_decoded));
+
+        let mut with_tail = [0x90u8; 16];
+        with_tail[..ZERO_LOOP.len()].copy_from_slice(&ZERO_LOOP);
+        assert_eq!(cache.lookup(rip, &with_tail), Some(loop_decoded));
+
+        // Mutating add immediate, cmp limit register, or jb offset must miss.
+        let mut bad_add = ZERO_LOOP;
+        bad_add[6] = 0x20;
+        assert_eq!(cache.lookup(rip, &bad_add), None);
+
+        let mut bad_cmp = ZERO_LOOP;
+        bad_cmp[9] = 0xd8; // cmp rax, rbx
+        assert_eq!(cache.lookup(rip, &bad_cmp), None);
+
+        let mut bad_jb = ZERO_LOOP;
+        bad_jb[11] = 0xf5; // jb rip + 1
+        assert_eq!(cache.lookup(rip, &bad_jb), None);
+
+        // Re-inserting the invalidated tail (`Op::Clzero`) clears the stale ZeroLoop entry.
+        let non_loop = classify(&bad_jb, rip);
+        assert_eq!(non_loop.op, Some(Op::Clzero { addr32: false }));
+        cache.insert(rip, &bad_jb, non_loop);
+        assert_eq!(cache.lookup(rip, &bad_jb), None);
+        assert_eq!(cache.lookup(rip, &ZERO_LOOP), None);
+    }
+
+    #[test]
+    fn decoded_cache_evicts_oldest_slot_past_capacity() {
+        let mut cache = DecodedCache::EMPTY;
+        let rip_at = |i: usize| 0x10000 + (i as u64) * 0x10;
+        for i in 0..DECODED_SLOTS {
+            let rip = rip_at(i);
+            cache.insert(rip, &RDPRU, classify(&RDPRU, rip));
+        }
+        assert_eq!(cache.lookup(rip_at(0), &RDPRU), Some(classify(&RDPRU, rip_at(0))));
+
+        // Updating an existing slot must keep all 16 entries and preserve FIFO eviction order.
+        let updated_rip = rip_at(5);
+        let updated = classify(&MWAITX, updated_rip);
+        cache.insert(updated_rip, &MWAITX, updated);
+        for i in 0..DECODED_SLOTS {
+            let rip = rip_at(i);
+            if rip == updated_rip {
+                assert_eq!(cache.lookup(rip, &MWAITX), Some(updated));
+            } else {
+                assert_eq!(cache.lookup(rip, &RDPRU), Some(classify(&RDPRU, rip)));
+            }
+        }
+
+        // Inserting a 17th and 18th RIP evicts slots 0 and 1 in order.
+        let rip16 = rip_at(DECODED_SLOTS);
+        let d16 = classify(&RDPRU, rip16);
+        cache.insert(rip16, &RDPRU, d16);
+        assert_eq!(cache.lookup(rip16, &RDPRU), Some(d16));
+        assert_eq!(cache.lookup(rip_at(0), &RDPRU), None);
+        assert_eq!(cache.lookup(rip_at(1), &RDPRU), Some(classify(&RDPRU, rip_at(1))));
+
+        let rip17 = rip_at(DECODED_SLOTS + 1);
+        let d17 = classify(&RDPRU, rip17);
+        cache.insert(rip17, &RDPRU, d17);
+        assert_eq!(cache.lookup(rip17, &RDPRU), Some(d17));
+        assert_eq!(cache.lookup(rip_at(1), &RDPRU), None);
+        assert_eq!(cache.lookup(updated_rip, &MWAITX), Some(updated));
+        let last = rip_at(DECODED_SLOTS - 1);
+        assert_eq!(cache.lookup(last, &RDPRU), Some(classify(&RDPRU, last)));
+    }
 }
