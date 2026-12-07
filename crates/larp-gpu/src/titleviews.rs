@@ -48,18 +48,24 @@ impl Views {
 }
 
 /// The other addresses (block starts) whose views show the same section
-/// bytes as the block at `block` (a block start), if a view holds it.
-pub(crate) fn aliases_of_block(block: usize) -> Vec<usize> {
+/// bytes as the block at `block` (a block start), if a view holds it;
+/// `None` if there are `crate::watch::MANY_VIEWS` or more. They are not
+/// listed then: the title shows one page wherever it has nothing, at
+/// thousands of addresses, and each view of it mapped asked for them
+/// (`crate::watch::views_mapped`), a list as long as the views so far for
+/// every view.
+pub(crate) fn aliases_of_block(block: usize) -> Option<Vec<usize>> {
     let v = views();
     let Some((&base, &(_, section, offset))) = v.views.range(..=block).next_back().filter(|(b, w)| **b + w.0 > block)
     else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let key = (section, offset + (block - base) as u64);
-    v.by_bytes
-        .get(&key)
-        .map(|set| set.iter().copied().filter(|&a| a != block).collect())
-        .unwrap_or_default()
+    let Some(set) = v.by_bytes.get(&key) else {
+        return Some(Vec::new());
+    };
+    let others = set.len() - usize::from(set.contains(&block));
+    (others < crate::watch::MANY_VIEWS).then(|| set.iter().copied().filter(|&a| a != block).collect())
 }
 
 fn views() -> std::sync::MutexGuard<'static, Views> {
@@ -118,4 +124,49 @@ pub(crate) fn shown(at: usize, len: usize) -> bool {
         reached += bytes;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Maps `[at, at + len)` as a view of `section` from `offset`, as
+    /// [`title_memory_view`] does, without telling the write guards.
+    fn map(at: usize, len: usize, section: usize, offset: u64) {
+        let mut v = views();
+        if let Some(old) = v.views.insert(at, (len, section, offset)) {
+            v.index(at, old, false);
+        }
+        v.index(at, (len, section, offset), true);
+    }
+
+    #[test]
+    fn a_block_shown_at_a_few_addresses_lists_the_others() {
+        let (section, base) = (0x5ec7_0001, 0x7100_0000_0000);
+        for i in 0..3 {
+            map(base + i * 0x100_0000, ALIAS_BLOCK, section, 0);
+        }
+        let mut others = aliases_of_block(base).unwrap();
+        others.sort_unstable();
+        assert_eq!(others, [base + 0x100_0000, base + 0x200_0000]);
+    }
+
+    #[test]
+    fn a_block_shown_at_many_addresses_lists_none() {
+        let (section, base) = (0x5ec7_0002, 0x7200_0000_0000);
+        let many = crate::watch::MANY_VIEWS;
+        for i in 0..many {
+            map(base + i * ALIAS_BLOCK, ALIAS_BLOCK, section, 0);
+        }
+        // One less than the bound of other views: still listed.
+        assert_eq!(aliases_of_block(base).map(|a| a.len()), Some(many - 1));
+        map(base + many * ALIAS_BLOCK, ALIAS_BLOCK, section, 0);
+        assert_eq!(aliases_of_block(base), None);
+        assert_eq!(aliases_of_block(base + many * ALIAS_BLOCK), None);
+    }
+
+    #[test]
+    fn a_block_no_view_holds_has_no_others() {
+        assert_eq!(aliases_of_block(0x7300_0000_0000), Some(Vec::new()));
+    }
 }
