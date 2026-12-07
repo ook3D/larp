@@ -19,10 +19,11 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex, Once, RwLock};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -69,10 +70,15 @@ const MANIFEST: &str = "manifest";
 const READABLE: usize = 100;
 
 /// Every save operation, so none sees another's half-made version.
-static SAVES: Mutex<()> = Mutex::new(());
+/// Readers share access; mutations (commit, delete, migration) are exclusive.
+static SAVES: RwLock<()> = RwLock::new(());
 
-fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
-    SAVES.lock().unwrap_or_else(|e| e.into_inner())
+fn saves_read() -> std::sync::RwLockReadGuard<'static, ()> {
+    SAVES.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn saves_write() -> std::sync::RwLockWriteGuard<'static, ()> {
+    SAVES.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -141,6 +147,8 @@ struct Version {
     display: String,
     /// Blob names; blob `i` is the file `i`.
     blobs: Vec<String>,
+    /// Byte length of each blob, captured while verifying completeness.
+    sizes: Vec<u64>,
 }
 
 impl Version {
@@ -149,9 +157,15 @@ impl Version {
     }
 
     fn sizes(&self) -> Vec<(String, u64)> {
-        let size = |i| std::fs::metadata(self.blob(i)).map_or(0, |m| m.len());
-        let blobs = self.blobs.iter().enumerate();
-        blobs.map(|(i, n)| (n.clone(), size(i))).collect()
+        self.blobs
+            .iter()
+            .zip(&self.sizes)
+            .map(|(n, &s)| (n.clone(), s))
+            .collect()
+    }
+
+    fn total_size(&self) -> u64 {
+        self.sizes.iter().sum()
     }
 }
 
@@ -188,7 +202,7 @@ fn version_number(name: &str) -> Option<u64> {
 
 /// VIctory's recovery rule: establish a readable version before pruning
 /// any older one. A broken newer directory keeps its number, not its priority.
-fn current(dir: &Path) -> std::io::Result<Option<Version>> {
+fn current_in(dir: &Path, prune: bool) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
     for entry in std::fs::read_dir(dir)? {
@@ -198,7 +212,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         if let Some(n) = version_number(&file) {
             highest = highest.max(n);
             if entry.file_type()?.is_dir() { committed.push(n); }
-        } else if file.strip_suffix(".new").and_then(version_number).is_some() {
+        } else if prune && file.strip_suffix(".new").and_then(version_number).is_some() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -217,18 +231,29 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
             continue;
         }
-        let complete = (0..blobs.len()).try_fold(true, |ok, b| -> std::io::Result<bool> {
+        let mut sizes = Vec::with_capacity(blobs.len());
+        let mut complete = true;
+        for b in 0..blobs.len() {
             match std::fs::metadata(path.join(b.to_string())) {
-                Ok(m) => Ok(ok && m.is_file()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(e),
+                Ok(m) if m.is_file() => sizes.push(m.len()),
+                Ok(_) => {
+                    complete = false;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    complete = false;
+                    break;
+                }
+                Err(e) => return Err(e),
             }
-        })?;
-        if !complete { continue; }
-        for old in &committed[i + 1..] {
-            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
         }
-        return Ok(Some(Version { dir: path, highest, name, display, blobs }));
+        if !complete { continue; }
+        if prune {
+            for old in &committed[i + 1..] {
+                let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
+            }
+        }
+        return Ok(Some(Version { dir: path, highest, name, display, blobs, sizes }));
     }
     if highest == 0 { Ok(None) } else {
         Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no complete committed save version"))
@@ -237,8 +262,8 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
 
 /// The version of container `name` in `dir`; none for a missing container
 /// or another name that hashes alike.
-fn current_named(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
-    match current(dir) {
+fn current_named_in(dir: &Path, name: &str, prune: bool) -> std::io::Result<Option<Version>> {
+    match current_in(dir, prune) {
         Ok(v) => Ok(v.filter(|v| v.name == name)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -284,29 +309,60 @@ fn commit(
     Ok(())
 }
 
-/// The containers under a provider's root, by exact name; containers in
-/// the old one-file-per-blob layout are converted first.
-fn containers(root: &Path) -> Vec<(String, PathBuf)> {
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        let path = entry.path();
-        let file = entry.file_name().to_string_lossy().into_owned();
-        if !path.is_dir() {
-            continue;
-        }
-        if file.ends_with(".gone") {
-            let _ = std::fs::remove_dir_all(&path);
-        } else if file.contains('~') {
-            if let Ok(Some(v)) = current(&path) {
-                out.push((v.name, path));
-            }
-        } else if let Some(name) = decode(&file)
-            && let Some(dir) = migrate(root, &name, &path)
+/// Converts old one-file-per-blob containers and cleans `.gone` directories
+/// under `root`, without scanning already-versioned `~` containers or taking
+/// `SAVES` unless cleanup/migration is actually needed.
+fn migrate_root(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut needs_cleanup = false;
+    for entry in entries.flatten() {
+        let file = entry.file_name();
+        let file = file.to_string_lossy();
+        if (file.ends_with(".gone") || (!file.contains('~') && decode(&file).is_some()))
+            && entry.file_type().is_ok_and(|t| t.is_dir())
         {
-            out.push((name, dir));
+            needs_cleanup = true;
+            break;
         }
     }
-    out.sort();
+    if !needs_cleanup {
+        return;
+    }
+    let _saves = saves_write();
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if file.ends_with(".gone") {
+            let _ = std::fs::remove_dir_all(&path);
+        } else if !file.contains('~')
+            && let Some(name) = decode(&file)
+        {
+            let _ = migrate(root, &name, &path);
+        }
+    }
+}
+
+/// The active container versions under a provider's root, sorted by name.
+fn container_versions(root: &Path) -> Vec<Version> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if file.contains('~')
+            && let Ok(Some(v)) = current_in(&path, false)
+        {
+            out.push(v);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
@@ -314,7 +370,7 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
 /// a `.display` file) into a committed version, then removes it.
 fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     let dir = container_dir(root, name);
-    let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
+    let done = current_named_in(&dir, name, true).ok()?.is_some(); // a crash after the commit
     if !done {
         let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
         let mut blobs: Vec<(String, Vec<u8>)> = std::fs::read_dir(old)
@@ -337,12 +393,35 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     Some(dir)
 }
 
-fn used_bytes(root: &Path) -> u64 {
-    containers(root)
-        .iter()
-        .filter_map(|(name, dir)| current_named(dir, name).ok().flatten())
-        .map(|v| v.sizes().iter().map(|(_, size)| size).sum::<u64>())
-        .sum()
+fn used_bytes_except(root: &Path, skip_dir_name: Option<&std::ffi::OsStr>, prune: bool) -> u64 {
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        if skip_dir_name.is_some_and(|s| s == name.as_os_str()) {
+            continue;
+        }
+        let path = entry.path();
+        let file = name.to_string_lossy();
+        if file.ends_with(".gone") {
+            if prune {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        } else if file.contains('~') {
+            if let Ok(Some(v)) = current_in(&path, prune) {
+                total += v.total_size();
+            }
+        } else if prune
+            && let Some(decoded) = decode(&file)
+            && let Some(dir) = migrate(root, &decoded, &path)
+            && let Ok(Some(v)) = current_named_in(&dir, &decoded, true)
+        {
+            total += v.total_size();
+        }
+    }
+    total
 }
 
 struct Provider {
@@ -353,6 +432,10 @@ struct Container {
     dir: PathBuf,
 }
 struct Update {
+    inner: Arc<UpdateData>,
+}
+#[derive(Clone)]
+struct UpdateData {
     name: String,
     dir: PathBuf,
     display: Option<String>,
@@ -386,14 +469,8 @@ impl Provider {
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
-        let _saves = saves_lock();
-        containers(&root); // converts old containers now
+        migrate_root(&root); // converts old containers if any exist
         Ok(Provider { root })
-    }
-
-    fn remaining(&self) -> u64 {
-        let _saves = saves_lock();
-        remaining(&self.root)
     }
 
     fn container(&self, name: &str) -> Container {
@@ -406,8 +483,12 @@ impl Provider {
 
 /// Quota left under a provider's root, or less if the host disk is fuller.
 fn remaining(root: &Path) -> u64 {
+    let used = {
+        let _saves = saves_read();
+        used_bytes_except(root, None, false)
+    };
     QUOTA
-        .saturating_sub(used_bytes(root))
+        .saturating_sub(used)
         .min(storage::disk_free(root))
 }
 
@@ -435,11 +516,26 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
     }
 }
 
-impl Update {
+impl UpdateData {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
-        let _saves = saves_lock();
-        let current = match current(&self.dir) {
+        // Check `MAX_UPDATE` before acquiring `SAVES`: `Source::Kept`
+        // contributes 0 bytes, so `written` depends only on `self.changes`.
+        let written_max_check = {
+            let mut pending: Vec<(&str, usize)> = Vec::new();
+            for (name, data) in &self.changes {
+                pending.retain(|(n, _)| n != name);
+                if let Some(data) = data {
+                    pending.push((name, data.len()));
+                }
+            }
+            pending.iter().map(|(_, len)| *len).sum::<usize>()
+        };
+        if written_max_check > MAX_UPDATE {
+            return UPDATE_TOO_BIG;
+        }
+        let _saves = saves_write();
+        let current = match current_in(&self.dir, true) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return io_error(&self.dir, &e),
@@ -470,18 +566,25 @@ impl Update {
                 Source::Kept(_) => 0,
             })
             .sum();
-        if written > MAX_UPDATE {
-            return UPDATE_TOO_BIG;
-        }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
-            let sizes = v.sizes();
-            let changed = sizes.iter().filter(|(n, _)| self.changes.iter().any(|(c, _)| c == n));
-            changed.map(|(_, size)| size).sum()
+            v.blobs
+                .iter()
+                .zip(&v.sizes)
+                .filter(|(n, _)| self.changes.iter().any(|(c, _)| c == *n))
+                .map(|(_, size)| *size)
+                .sum()
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
-        if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
-            return hr;
+        if (written as u64) > free {
+            return OUT_OF_LOCAL_STORAGE;
+        }
+        if (written as u64) > replaced {
+            let current_used = current.as_ref().map_or(0, Version::total_size);
+            let total_used = current_used + used_bytes_except(root, self.dir.file_name(), true);
+            if let Some(hr) = no_room(written as u64, replaced, total_used, free) {
+                return hr;
+            }
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
@@ -512,7 +615,7 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     std::fs::create_dir(dir.join("v09")).unwrap();
     let c = Container { dir: dir.clone(), name: "test".into() };
     assert_eq!(read(&c, None).unwrap()[0].1, b"last good");
-    let update = Update { dir: dir.clone(), name: "test".into(), display: None,
+    let update = UpdateData { dir: dir.clone(), name: "test".into(), display: None,
         changes: vec![("checkpoint".into(), Some(b"next".to_vec()))] };
     assert_eq!(update.submit(), S_OK);
     assert!(dir.join("v5/manifest").is_file());
@@ -523,9 +626,9 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
 
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
-    let _saves = saves_lock();
+    let _saves = saves_write();
     let dir = container_dir(root, name);
-    match current_named(&dir, name) {
+    match current_named_in(&dir, name, true) {
         Ok(Some(_)) => {}
         Ok(None) => return S_OK,
         Err(e) => return io_error(&dir, &e),
@@ -541,8 +644,8 @@ fn delete(root: &Path, name: &str) -> HRESULT {
 
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
-    let _saves = saves_lock();
-    let version = current_named(&c.dir, &c.name)
+    let _saves = saves_read();
+    let version = current_named_in(&c.dir, &c.name, false)
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
@@ -607,28 +710,21 @@ pub struct BlobInfo {
     pub size: u32,
 }
 
-/// Calls `callback` with the information of each container that passes
-/// `keep` until it returns false; never under our lock (it may call us).
-fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callback: ContainerCallback) {
-    let infos: Vec<(CString, CString, u32, u64, i64)> = {
-        let _saves = saves_lock();
-        containers(root)
-            .into_iter()
-            .filter(|(name, _)| keep(name))
-            .filter_map(|(name, dir)| current_named(&dir, &name).ok().flatten())
-            .map(|v| {
-                let modified = std::fs::metadata(v.dir.join(MANIFEST))
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_secs() as i64);
-                let size = v.sizes().iter().map(|(_, s)| s).sum();
-                let count = v.blobs.len() as u32;
-                (cstring(&v.name), cstring(&v.display), count, size, modified)
-            })
-            .collect()
-    };
-    for (name, display, blob_count, total_size, last_modified) in &infos {
+fn container_entry(v: &Version) -> (CString, CString, u32, u64, i64) {
+    let modified = std::fs::metadata(v.dir.join(MANIFEST))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64);
+    (cstring(&v.name), cstring(&v.display), v.blobs.len() as u32, v.total_size(), modified)
+}
+
+fn invoke_container_callbacks(
+    infos: &[(CString, CString, u32, u64, i64)],
+    context: *mut c_void,
+    callback: ContainerCallback,
+) {
+    for (name, display, blob_count, total_size, last_modified) in infos {
         let info = ContainerInfo {
             name: name.as_ptr(),
             display_name: display.as_ptr(),
@@ -643,8 +739,303 @@ fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callba
     }
 }
 
+/// Calls `callback` with the information of each container under `root`
+/// until it returns false; never under our lock (it may call us).
+fn report(root: &Path, context: *mut c_void, callback: ContainerCallback) {
+    let infos: Vec<(CString, CString, u32, u64, i64)> = {
+        let _saves = saves_read();
+        container_versions(root).iter().map(container_entry).collect()
+    };
+    invoke_container_callbacks(&infos, context, callback);
+}
+
 fn cstring(s: &str) -> CString {
     CString::new(s.replace('\0', "")).unwrap_or_default()
+}
+
+const E_UNEXPECTED: HRESULT = 0x8000_FFFF_u32 as i32;
+const OP_BEGIN: u32 = 0;
+const OP_GET_RESULT: u32 = 2;
+const OP_CLEANUP: u32 = 4;
+
+type AsyncJob = Box<dyn FnOnce() + Send>;
+type AsyncProvider = extern "system" fn(u32, *const xasync::ProviderData) -> HRESULT;
+
+struct SaveWorker {
+    queue: Mutex<VecDeque<AsyncJob>>,
+    ready: Condvar,
+    started: Once,
+}
+
+static WORKER: SaveWorker = SaveWorker {
+    queue: Mutex::new(VecDeque::new()),
+    ready: Condvar::new(),
+    started: Once::new(),
+};
+
+fn enqueue_work(job: impl FnOnce() + Send + 'static) {
+    WORKER.started.call_once(|| {
+        std::thread::spawn(|| {
+            larp_tracy::thread_name("xgamesave: worker");
+            super::placement::title_thread();
+            loop {
+                let job = {
+                    let mut q = WORKER.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    while q.is_empty() {
+                        q = WORKER.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                    q.pop_front()
+                };
+                if let Some(job) = job
+                    && std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err()
+                {
+                    tracing::error!("xgamesave: worker job panicked");
+                }
+            }
+        });
+    });
+    WORKER
+        .queue
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(Box::new(job));
+    WORKER.ready.notify_one();
+}
+
+#[cfg(test)]
+trait AsyncHooks: Send + Sync + 'static {
+    fn on_call_created(&self, _call: &Arc<AsyncCall>) {}
+    fn on_call_dropped(&self) {}
+    fn on_op(&self, _op: u32) {}
+    fn enqueue(&self, job: AsyncJob) {
+        enqueue_work(job);
+    }
+    fn begin(
+        &self,
+        block: *mut AsyncBlock,
+        context: *mut c_void,
+        identity: *const c_void,
+        provider: AsyncProvider,
+    ) -> HRESULT {
+        xasync::XAsyncBegin(block, context, identity, std::ptr::null(), Some(provider))
+    }
+    fn complete(&self, block: *mut AsyncBlock, hr: HRESULT, len: usize) {
+        xasync::XAsyncComplete(block, hr, len);
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ASYNC_HOOKS: std::cell::RefCell<Option<Arc<dyn AsyncHooks>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct HooksGuard(Option<Arc<dyn AsyncHooks>>);
+
+#[cfg(test)]
+impl Drop for HooksGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        TEST_ASYNC_HOOKS.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+#[cfg(test)]
+fn install_async_hooks(hooks: Arc<dyn AsyncHooks>) -> HooksGuard {
+    let prev = TEST_ASYNC_HOOKS.with(|slot| slot.borrow_mut().replace(hooks));
+    HooksGuard(prev)
+}
+
+#[derive(Clone)]
+enum AsyncSeam {
+    Prod,
+    #[cfg(test)]
+    Custom(Arc<dyn AsyncHooks>),
+}
+
+impl AsyncSeam {
+    fn current() -> Self {
+        #[cfg(test)]
+        if let Some(hooks) = TEST_ASYNC_HOOKS.with(|slot| slot.borrow().clone()) {
+            return Self::Custom(hooks);
+        }
+        Self::Prod
+    }
+
+    fn on_call_created(&self, call: &Arc<AsyncCall>) {
+        match self {
+            Self::Prod => {
+                let _ = call;
+            }
+            #[cfg(test)]
+            Self::Custom(hooks) => hooks.on_call_created(call),
+        }
+    }
+
+    #[cfg(test)]
+    fn on_call_dropped(&self) {
+        match self {
+            Self::Prod => {}
+            Self::Custom(hooks) => hooks.on_call_dropped(),
+        }
+    }
+
+    fn on_op(&self, op: u32) {
+        match self {
+            Self::Prod => {
+                let _ = op;
+            }
+            #[cfg(test)]
+            Self::Custom(hooks) => hooks.on_op(op),
+        }
+    }
+
+    fn enqueue(&self, job: AsyncJob) {
+        match self {
+            Self::Prod => enqueue_work(job),
+            #[cfg(test)]
+            Self::Custom(hooks) => hooks.enqueue(job),
+        }
+    }
+
+    fn begin(
+        &self,
+        block: *mut AsyncBlock,
+        context: *mut c_void,
+        identity: *const c_void,
+        provider: AsyncProvider,
+    ) -> HRESULT {
+        match self {
+            Self::Prod => {
+                xasync::XAsyncBegin(block, context, identity, std::ptr::null(), Some(provider))
+            }
+            #[cfg(test)]
+            Self::Custom(hooks) => hooks.begin(block, context, identity, provider),
+        }
+    }
+
+    fn complete(&self, block: *mut AsyncBlock, hr: HRESULT, len: usize) {
+        match self {
+            Self::Prod => xasync::XAsyncComplete(block, hr, len),
+            #[cfg(test)]
+            Self::Custom(hooks) => hooks.complete(block, hr, len),
+        }
+    }
+}
+
+struct AsyncCall {
+    work: Mutex<Option<Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>>>,
+    result: Mutex<Vec<u8>>,
+    seam: AsyncSeam,
+}
+
+#[cfg(test)]
+impl Drop for AsyncCall {
+    fn drop(&mut self) {
+        self.seam.on_call_dropped();
+    }
+}
+
+fn run_async(
+    block: *mut AsyncBlock,
+    identity: *const c_void,
+    work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
+) -> HRESULT {
+    run_async_with(block, identity, work, AsyncSeam::current())
+}
+
+fn run_async_with(
+    block: *mut AsyncBlock,
+    identity: *const c_void,
+    work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
+    seam: AsyncSeam,
+) -> HRESULT {
+    extern "system" fn provider(op: u32, data: *const xasync::ProviderData) -> HRESULT {
+        // SAFETY: the runtime passes valid provider data; `context` is an
+        // `Arc<AsyncCall>` until `OP_CLEANUP` drops it.
+        let data = unsafe { &*data };
+        let raw = data.context.cast::<AsyncCall>();
+        match op {
+            OP_CLEANUP => {
+                // SAFETY: balances the `Arc::into_raw` passed to `XAsyncBegin`.
+                let call = unsafe { Arc::from_raw(raw) };
+                let seam = call.seam.clone();
+                drop(call);
+                seam.on_op(OP_CLEANUP);
+            }
+            OP_BEGIN => {
+                // SAFETY: valid until `OP_CLEANUP`; take a second `Arc` for the worker.
+                let call = unsafe {
+                    Arc::increment_strong_count(raw);
+                    Arc::from_raw(raw)
+                };
+                let seam = call.seam.clone();
+                seam.on_op(OP_BEGIN);
+                let work = call.work.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let block = data.block as usize;
+                let complete_seam = seam.clone();
+                seam.enqueue(Box::new(move || {
+                    let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        work.map_or(Err(xasync::E_ABORT), |w| w())
+                    })) {
+                        Ok(res) => res,
+                        Err(_) => {
+                            tracing::error!("xgamesave: async work panicked");
+                            Err(E_UNEXPECTED)
+                        }
+                    };
+                    let (hr, len) = match res {
+                        Ok(bytes) => {
+                            let len = bytes.len();
+                            *call.result.lock().unwrap_or_else(|e| e.into_inner()) = bytes;
+                            (S_OK, len)
+                        }
+                        Err(hr) => (hr, 0),
+                    };
+                    // Drop the worker's `Arc` before signaling completion so waiters
+                    // observe `OP_CLEANUP` releasing the final reference promptly.
+                    drop(call);
+                    complete_seam.complete(block as *mut AsyncBlock, hr, len);
+                }));
+            }
+            OP_GET_RESULT => {
+                // SAFETY: valid until `OP_CLEANUP`; `XAsyncGetResult` verified buffer size.
+                let call = unsafe { &*raw };
+                call.seam.on_op(OP_GET_RESULT);
+                let bytes = call.result.lock().unwrap_or_else(|e| e.into_inner());
+                if !bytes.is_empty() {
+                    if data.buffer.is_null() || data.buffer_size < bytes.len() {
+                        return xasync::E_NOT_SUFFICIENT_BUFFER;
+                    }
+                    // SAFETY: caller checked `buffer_size >= bytes.len()`.
+                    unsafe {
+                        data.buffer
+                            .cast::<u8>()
+                            .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+                    }
+                }
+            }
+            _ => {}
+        }
+        S_OK
+    }
+
+    let call = Arc::new(AsyncCall {
+        work: Mutex::new(Some(Box::new(work))),
+        result: Mutex::new(Vec::new()),
+        seam,
+    });
+    let call_seam = call.seam.clone();
+    call_seam.on_call_created(&call);
+    let raw = Arc::into_raw(call);
+    let hr = call_seam.begin(block, raw.cast_mut().cast(), identity, provider);
+    if hr < 0 {
+        // Refused before the call existed, so `OP_CLEANUP` will not run.
+        // SAFETY: balances `Arc::into_raw` above.
+        drop(unsafe { Arc::from_raw(raw) });
+    }
+    hr
 }
 
 static INIT: u8 = 0;
@@ -661,12 +1052,13 @@ extern "system" fn initialize_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let saves = runtime::title().saves();
-    let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
-        Err(NO_ACCESS)
-    } else {
-        Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
-    };
-    xasync::finished_with(block, (&raw const INIT).cast(), result)
+    if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+        return xasync::finished_with(block, (&raw const INIT).cast(), Err(NO_ACCESS));
+    }
+    let config = text(config);
+    run_async(block, (&raw const INIT).cast(), move || {
+        Provider::open(&saves, config.as_deref()).map(|p| xasync::bytes(give(p)))
+    })
 }
 extern "system" fn initialize_result(
     _: This,
@@ -684,10 +1076,13 @@ extern "system" fn quota_async(
     provider: *const Provider,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let result = get(provider)
-        .ok_or(E_INVALIDARG)
-        .map(|p| xasync::bytes(p.remaining() as i64));
-    xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), result)
+    let Some(p) = get(provider) else {
+        return xasync::finished_with(block, (&raw const QUOTA_CALL).cast(), Err(E_INVALIDARG));
+    };
+    let root = p.root.clone();
+    run_async(block, (&raw const QUOTA_CALL).cast(), move || {
+        Ok(xasync::bytes(remaining(&root) as i64))
+    })
 }
 extern "system" fn quota_result(_: This, block: *mut AsyncBlock, out: *mut i64) -> HRESULT {
     xasync::result(block, (&raw const QUOTA_CALL).cast(), out)
@@ -699,12 +1094,19 @@ extern "system" fn delete_async(
     name: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let hr = match (get(provider), text(name)) {
-        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
-        (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
-        _ => E_INVALIDARG,
-    };
-    xasync::finished(block, (&raw const DELETE).cast(), hr)
+    match (get(provider), text(name)) {
+        (Some(p), Some(name)) if valid_container(&name) => {
+            let root = p.root.clone();
+            run_async(block, (&raw const DELETE).cast(), move || {
+                let hr = delete(&root, &name);
+                if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
+            })
+        }
+        (Some(_), Some(_)) => {
+            xasync::finished(block, (&raw const DELETE).cast(), INVALID_CONTAINER_NAME)
+        }
+        _ => xasync::finished(block, (&raw const DELETE).cast(), E_INVALIDARG),
+    }
 }
 extern "system" fn delete_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -726,7 +1128,17 @@ extern "system" fn container_info(
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
     }
-    report(&p.root, |n| n == name, context, callback);
+    let dir = container_dir(&p.root, &name);
+    let info = {
+        let _saves = saves_read();
+        current_named_in(&dir, &name, false)
+            .ok()
+            .flatten()
+            .map(|v| container_entry(&v))
+    };
+    if let Some(entry) = info {
+        invoke_container_callbacks(&[entry], context, callback);
+    }
     S_OK
 }
 
@@ -739,7 +1151,7 @@ extern "system" fn enumerate_containers(
     let (Some(p), Some(callback)) = (get(provider), callback) else {
         return E_INVALIDARG;
     };
-    report(&p.root, |_| true, context, callback);
+    report(&p.root, context, callback);
     S_OK
 }
 
@@ -774,8 +1186,8 @@ extern "system" fn enumerate_blobs(
     };
     let prefix = text(prefix).unwrap_or_default();
     let blobs = {
-        let _saves = saves_lock();
-        let version = current_named(&c.dir, &c.name).ok().flatten();
+        let _saves = saves_read();
+        let version = current_named_in(&c.dir, &c.name, false).ok().flatten();
         version.map(|v| v.sizes()).unwrap_or_default()
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
@@ -826,11 +1238,17 @@ extern "system" fn read_async(
     count: u32,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let result = match get(container) {
-        Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
-        None => Err(E_INVALIDARG),
+    let Some(c) = get(container) else {
+        return xasync::finished_with(block, (&raw const READ).cast(), Err(E_INVALIDARG));
     };
-    xasync::finished_with(block, (&raw const READ).cast(), result)
+    let container = Container {
+        name: c.name.clone(),
+        dir: c.dir.clone(),
+    };
+    let wanted = names(blob_names, count);
+    run_async(block, (&raw const READ).cast(), move || {
+        read(&container, wanted).map(|blobs| layout(&blobs, 0))
+    })
 }
 extern "system" fn read_result(
     _: This,
@@ -880,10 +1298,12 @@ extern "system" fn create_update(
     put(
         out,
         give(Update {
-            name: c.name.clone(),
-            dir: c.dir.clone(),
-            display: text(display),
-            changes: Vec::new(),
+            inner: Arc::new(UpdateData {
+                name: c.name.clone(),
+                dir: c.dir.clone(),
+                display: text(display),
+                changes: Vec::new(),
+            }),
         }),
     )
 }
@@ -914,7 +1334,7 @@ extern "system" fn write_blob(
         // SAFETY: the title passes `size` bytes.
         unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
     };
-    update.changes.push((name, Some(data)));
+    Arc::make_mut(&mut update.inner).changes.push((name, Some(data)));
     S_OK
 }
 
@@ -922,7 +1342,7 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     // SAFETY: as in `write_blob`.
     match (unsafe { update.as_mut() }, text(name)) {
         (Some(update), Some(name)) if !name.is_empty() => {
-            update.changes.push((name, None));
+            Arc::make_mut(&mut update.inner).changes.push((name, None));
             S_OK
         }
         _ => E_INVALIDARG,
@@ -930,8 +1350,14 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let Some(update) = get(update) else {
+        return xasync::finished(block, (&raw const SUBMIT).cast(), E_INVALIDARG);
+    };
+    let inner = update.inner.clone();
+    run_async(block, (&raw const SUBMIT).cast(), move || {
+        let hr = inner.submit();
+        if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
+    })
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -970,3 +1396,836 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Weak;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "larp-xgamesave-{label}-{}-{unique}-{id}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn crash_mid_commit_preserves_prior_version_and_recovers_on_next_submit() {
+        let temp = TempRoot::new("crash-mid-commit");
+        let dir = container_dir(&temp.0, "slot");
+        commit(&dir, 1, "slot", "first", &[("save", Source::Data(b"v1-good"))]).unwrap();
+
+        // Simulate a crash partway through staging v2.new (missing manifest and partial blob).
+        let staged = dir.join("v2.new");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("0"), b"partial").unwrap();
+
+        let c = Container {
+            dir: dir.clone(),
+            name: "slot".into(),
+        };
+        assert_eq!(read(&c, None).unwrap(), vec![("save".into(), b"v1-good".to_vec())]);
+        assert!(
+            staged.is_dir(),
+            "read path (prune=false) must not remove .new under shared lock"
+        );
+
+        let update = UpdateData {
+            name: "slot".into(),
+            dir: dir.clone(),
+            display: Some("second".into()),
+            changes: vec![("save".into(), Some(b"v2-good".to_vec()))],
+        };
+        assert_eq!(update.submit(), S_OK);
+        assert!(!staged.exists(), "writer (prune=true) cleans orphaned v2.new");
+        assert!(dir.join("v2/manifest").is_file());
+        assert!(!dir.join("v1").exists());
+        assert_eq!(read(&c, None).unwrap(), vec![("save".into(), b"v2-good".to_vec())]);
+    }
+
+    #[test]
+    fn pruning_runs_only_after_finding_a_complete_version() {
+        let temp = TempRoot::new("prune-after-complete");
+        let dir = container_dir(&temp.0, "slot");
+        commit(&dir, 1, "slot", "", &[("a", Source::Data(b"one"))]).unwrap();
+        commit(&dir, 2, "slot", "", &[("a", Source::Data(b"two"))]).unwrap();
+        // Incomplete v3 (manifest references a missing blob).
+        std::fs::create_dir(dir.join("v3")).unwrap();
+        std::fs::write(dir.join("v3/manifest"), manifest("slot", "", &["missing"])).unwrap();
+
+        {
+            let _r = saves_read();
+            let v = current_in(&dir, false).unwrap().unwrap();
+            assert_eq!(v.dir, dir.join("v2"));
+            assert!(dir.join("v1").is_dir(), "read path must not prune older versions");
+            assert!(dir.join("v3").is_dir());
+        }
+        {
+            let _w = saves_write();
+            let v = current_in(&dir, true).unwrap().unwrap();
+            assert_eq!(v.dir, dir.join("v2"));
+            assert!(!dir.join("v1").exists(), "older v1 pruned once v2 is complete");
+            assert!(
+                dir.join("v3").is_dir(),
+                "incomplete newer v3 keeps its version number instead of being skipped & reused"
+            );
+        }
+
+        // If no version is complete at all, pruning does not destroy anything or invent None.
+        let orphan_temp = TempRoot::new("prune-only-broken");
+        let broken_dir = container_dir(&orphan_temp.0, "broken");
+        std::fs::create_dir_all(broken_dir.join("v1")).unwrap();
+        std::fs::write(
+            broken_dir.join("v1/manifest"),
+            manifest("broken", "", &["missing"]),
+        )
+        .unwrap();
+        let _w = saves_write();
+        assert!(current_in(&broken_dir, true).is_err());
+        assert!(broken_dir.join("v1").is_dir());
+    }
+
+    #[test]
+    fn concurrent_read_and_commit_never_expose_partial_state() {
+        let temp = TempRoot::new("concurrent-rw");
+        let dir = container_dir(&temp.0, "concurrent");
+        let make_payload = |rev: u8| vec![rev; 4096];
+        let initial = UpdateData {
+            name: "concurrent".into(),
+            dir: dir.clone(),
+            display: Some("rev0".into()),
+            changes: vec![
+                ("meta".into(), Some(vec![0])),
+                ("blob".into(), Some(make_payload(0))),
+            ],
+        };
+        assert_eq!(initial.submit(), S_OK);
+
+        let c = Container {
+            dir: dir.clone(),
+            name: "concurrent".into(),
+        };
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    let mut last_seen = 0u8;
+                    while !done.load(std::sync::atomic::Ordering::Acquire) {
+                        let blobs = read(&c, None).expect("complete save must remain readable");
+                        let meta = &blobs.iter().find(|(n, _)| n == "meta").unwrap().1;
+                        let blob = &blobs.iter().find(|(n, _)| n == "blob").unwrap().1;
+                        assert_eq!(meta.len(), 1);
+                        let rev = meta[0];
+                        assert!(
+                            rev >= last_seen,
+                            "observed version regression {rev} < {last_seen}"
+                        );
+                        last_seen = rev;
+                        assert!(blob.iter().all(|&b| b == rev), "mixed blob from partial version");
+                        let versions = {
+                            let _r = saves_read();
+                            container_versions(&temp.0)
+                        };
+                        assert_eq!(versions.len(), 1);
+                        assert_eq!(versions[0].total_size(), 4097);
+                    }
+                });
+            }
+
+            for rev in 1u8..=16 {
+                let u = UpdateData {
+                    name: "concurrent".into(),
+                    dir: dir.clone(),
+                    display: Some(format!("rev{rev}")),
+                    changes: vec![
+                        ("meta".into(), Some(vec![rev])),
+                        ("blob".into(), Some(make_payload(rev))),
+                    ],
+                };
+                assert_eq!(u.submit(), S_OK);
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let final_blobs = read(&c, None).unwrap();
+        let final_meta = &final_blobs.iter().find(|(n, _)| n == "meta").unwrap().1;
+        assert_eq!(final_meta, &[16]);
+    }
+
+    static TEST_IDENTITY: u8 = 0;
+
+    fn test_identity() -> *const c_void {
+        (&raw const TEST_IDENTITY).cast()
+    }
+
+    fn zero_async_block(
+        queue: *const xasync::Queue,
+        callback: Option<extern "system" fn(*mut AsyncBlock)>,
+    ) -> AsyncBlock {
+        AsyncBlock {
+            queue,
+            context: std::ptr::null_mut(),
+            callback,
+            internal: [0; 4],
+        }
+    }
+
+    struct DropSentinel(Arc<AtomicUsize>);
+
+    impl Drop for DropSentinel {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum QueueMode {
+        Worker,
+        Deferred,
+    }
+
+    struct TestHooks {
+        mode: QueueMode,
+        begin_override: Option<HRESULT>,
+        weak: Mutex<Option<Weak<AsyncCall>>>,
+        events: Mutex<Vec<(&'static str, usize)>>,
+        call_drops: AtomicUsize,
+        queued: Mutex<VecDeque<AsyncJob>>,
+    }
+
+    impl TestHooks {
+        fn new(mode: QueueMode) -> Arc<Self> {
+            Arc::new(Self {
+                mode,
+                begin_override: None,
+                weak: Mutex::new(None),
+                events: Mutex::new(Vec::new()),
+                call_drops: AtomicUsize::new(0),
+                queued: Mutex::new(VecDeque::new()),
+            })
+        }
+
+        fn with_begin_error(hr: HRESULT) -> Arc<Self> {
+            Arc::new(Self {
+                mode: QueueMode::Deferred,
+                begin_override: Some(hr),
+                weak: Mutex::new(None),
+                events: Mutex::new(Vec::new()),
+                call_drops: AtomicUsize::new(0),
+                queued: Mutex::new(VecDeque::new()),
+            })
+        }
+
+        fn strong_count(&self) -> usize {
+            self.weak
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map_or(0, Weak::strong_count)
+        }
+
+        fn record(&self, label: &'static str) {
+            let rc = self.strong_count();
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((label, rc));
+        }
+
+        fn pop_job(&self) -> Option<AsyncJob> {
+            self.queued
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front()
+        }
+
+        fn queued_len(&self) -> usize {
+            self.queued.lock().unwrap_or_else(|e| e.into_inner()).len()
+        }
+
+        fn events(&self) -> Vec<(&'static str, usize)> {
+            self.events.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+
+        fn drops(&self) -> usize {
+            self.call_drops.load(Ordering::SeqCst)
+        }
+    }
+
+    impl AsyncHooks for TestHooks {
+        fn on_call_created(&self, call: &Arc<AsyncCall>) {
+            *self.weak.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(call));
+            self.record("call_created");
+        }
+
+        fn on_call_dropped(&self) {
+            self.call_drops.fetch_add(1, Ordering::SeqCst);
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(("call_dropped", 0));
+        }
+
+        fn on_op(&self, op: u32) {
+            match op {
+                OP_BEGIN => self.record("OP_BEGIN"),
+                OP_GET_RESULT => self.record("OP_GET_RESULT"),
+                OP_CLEANUP => self.record("OP_CLEANUP"),
+                _ => {}
+            }
+        }
+
+        fn enqueue(&self, job: AsyncJob) {
+            self.record("enqueue");
+            match self.mode {
+                QueueMode::Worker => enqueue_work(job),
+                QueueMode::Deferred => self
+                    .queued
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(job),
+            }
+        }
+
+        fn begin(
+            &self,
+            block: *mut AsyncBlock,
+            context: *mut c_void,
+            identity: *const c_void,
+            provider: AsyncProvider,
+        ) -> HRESULT {
+            self.record("begin_enter");
+            let hr = if let Some(forced) = self.begin_override {
+                forced
+            } else {
+                xasync::XAsyncBegin(block, context, identity, std::ptr::null(), Some(provider))
+            };
+            self.record("begin_exit");
+            hr
+        }
+
+        fn complete(&self, block: *mut AsyncBlock, hr: HRESULT, len: usize) {
+            self.record("complete_enter");
+            xasync::XAsyncComplete(block, hr, len);
+            self.record("complete_exit");
+        }
+    }
+
+    #[test]
+    fn enqueue_work_and_run_async_recover_from_panic_and_keep_worker_alive() {
+        // Raw worker-queue panic must not terminate the Once-initialized worker thread.
+        enqueue_work(|| panic!("simulated raw worker job panic"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        enqueue_work(move || {
+            let _ = tx.send(42u32);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("worker thread must survive panic and execute subsequent job"),
+            42
+        );
+
+        // `run_async` must catch panics inside `work()`, complete with failure HRESULT and size 0,
+        // release all Arc references cleanly, and keep serving subsequent async calls.
+        let hooks1 = TestHooks::new(QueueMode::Worker);
+        let sentinel_drops = Arc::new(AtomicUsize::new(0));
+        let sentinel = DropSentinel(sentinel_drops.clone());
+        let mut block1 = zero_async_block(std::ptr::null(), None);
+        assert_eq!(
+            run_async_with(
+                &mut block1,
+                test_identity(),
+                move || {
+                    let _guard = sentinel;
+                    panic!("simulated async work panic");
+                },
+                AsyncSeam::Custom(hooks1.clone()),
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut block1, true), E_UNEXPECTED);
+        let mut size1 = 999usize;
+        assert_eq!(
+            xasync::XAsyncGetResultSize(&mut block1, &mut size1),
+            E_UNEXPECTED
+        );
+        assert_eq!(size1, 999);
+        assert_eq!(block1.internal[2], 0);
+        assert_eq!(sentinel_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(hooks1.drops(), 1);
+        assert_eq!(hooks1.strong_count(), 0);
+
+        let hooks2 = TestHooks::new(QueueMode::Worker);
+        let mut block2 = zero_async_block(std::ptr::null(), None);
+        assert_eq!(
+            run_async_with(
+                &mut block2,
+                test_identity(),
+                || Ok(b"recovered".to_vec()),
+                AsyncSeam::Custom(hooks2.clone()),
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut block2, true), S_OK);
+        let mut size2 = 0usize;
+        assert_eq!(xasync::XAsyncGetResultSize(&mut block2, &mut size2), S_OK);
+        assert_eq!(size2, 9);
+        let mut buf = [0u8; 16];
+        let mut used = 0usize;
+        assert_eq!(
+            xasync::XAsyncGetResult(
+                &mut block2,
+                test_identity(),
+                buf.len(),
+                buf.as_mut_ptr().cast(),
+                &mut used,
+            ),
+            S_OK
+        );
+        assert_eq!(&buf[..used], b"recovered");
+        assert_eq!(hooks2.drops(), 1);
+        assert_eq!(hooks2.strong_count(), 0);
+    }
+
+    #[test]
+    fn async_lifecycle_callback_order_and_arc_balance() {
+        extern "system" fn completion_cb(block: *mut AsyncBlock) {
+            // SAFETY: `block.context` points to `hooks` for the duration of this test.
+            let hooks = unsafe { &*((*block).context.cast::<TestHooks>()) };
+            hooks.record("completion_cb");
+        }
+
+        let mut queue: *const xasync::Queue = std::ptr::null();
+        assert_eq!(xasync::XTaskQueueCreate(0, 0, &mut queue), S_OK);
+
+        let hooks = TestHooks::new(QueueMode::Deferred);
+        let mut block = zero_async_block(queue, Some(completion_cb));
+        block.context = Arc::as_ptr(&hooks).cast_mut().cast();
+
+        let work_drops = Arc::new(AtomicUsize::new(0));
+        let sentinel = DropSentinel(work_drops.clone());
+        let hooks_for_work = hooks.clone();
+        assert_eq!(
+            run_async_with(
+                &mut block,
+                test_identity(),
+                move || {
+                    let _guard = sentinel;
+                    hooks_for_work.record("work");
+                    Ok(b"payload-123".to_vec())
+                },
+                AsyncSeam::Custom(hooks.clone()),
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut block, false), xasync::E_PENDING);
+        assert_eq!(hooks.strong_count(), 2);
+        assert_eq!(hooks.drops(), 0);
+
+        hooks.pop_job().expect("job must be queued")();
+
+        assert_eq!(work_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(xasync::XAsyncGetStatus(&mut block, false), S_OK);
+        let mut size = 0usize;
+        assert_eq!(xasync::XAsyncGetResultSize(&mut block, &mut size), S_OK);
+        assert_eq!(size, 11);
+        assert_eq!(hooks.strong_count(), 1);
+        assert_eq!(hooks.drops(), 0);
+
+        assert!(xasync::XTaskQueueDispatch(queue, 1, 0));
+        assert_eq!(hooks.strong_count(), 1);
+        assert_eq!(hooks.drops(), 0);
+
+        let mut buf = [0u8; 32];
+        let mut used = 0usize;
+        assert_eq!(
+            xasync::XAsyncGetResult(
+                &mut block,
+                test_identity(),
+                buf.len(),
+                buf.as_mut_ptr().cast(),
+                &mut used,
+            ),
+            S_OK
+        );
+        assert_eq!(used, 11);
+        assert_eq!(&buf[..used], b"payload-123");
+        assert_eq!(hooks.drops(), 1);
+        assert_eq!(hooks.strong_count(), 0);
+        assert_eq!(
+            xasync::XAsyncGetResult(
+                &mut block,
+                test_identity(),
+                buf.len(),
+                buf.as_mut_ptr().cast(),
+                &mut used,
+            ),
+            xasync::E_ILLEGAL_METHOD_CALL
+        );
+        assert_eq!(hooks.drops(), 1);
+
+        assert_eq!(
+            hooks.events(),
+            vec![
+                ("call_created", 1),
+                ("begin_enter", 1),
+                ("OP_BEGIN", 2),
+                ("enqueue", 2),
+                ("begin_exit", 2),
+                ("work", 2),
+                ("complete_enter", 1),
+                ("complete_exit", 1),
+                ("completion_cb", 1),
+                ("OP_GET_RESULT", 1),
+                ("call_dropped", 0),
+                ("OP_CLEANUP", 0),
+            ]
+        );
+        xasync::XTaskQueueCloseHandle(queue);
+    }
+
+    #[test]
+    fn async_operation_returning_error_hresult_cleans_up_without_get_result() {
+        let hooks = TestHooks::new(QueueMode::Deferred);
+        let hooks_for_work = hooks.clone();
+        let mut block = zero_async_block(std::ptr::null(), None);
+        assert_eq!(
+            run_async_with(
+                &mut block,
+                test_identity(),
+                move || {
+                    hooks_for_work.record("work");
+                    Err(NO_ACCESS)
+                },
+                AsyncSeam::Custom(hooks.clone()),
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut block, false), xasync::E_PENDING);
+
+        hooks.pop_job().expect("job must be queued")();
+
+        assert_eq!(xasync::XAsyncGetStatus(&mut block, true), NO_ACCESS);
+        let mut size = 77usize;
+        assert_eq!(
+            xasync::XAsyncGetResultSize(&mut block, &mut size),
+            NO_ACCESS
+        );
+        assert_eq!(size, 77);
+        let mut used = 77usize;
+        assert_eq!(
+            xasync::XAsyncGetResult(
+                &mut block,
+                test_identity(),
+                0,
+                std::ptr::null_mut(),
+                &mut used,
+            ),
+            NO_ACCESS
+        );
+        assert_eq!(hooks.drops(), 1);
+        assert_eq!(hooks.strong_count(), 0);
+        assert_eq!(
+            hooks.events(),
+            vec![
+                ("call_created", 1),
+                ("begin_enter", 1),
+                ("OP_BEGIN", 2),
+                ("enqueue", 2),
+                ("begin_exit", 2),
+                ("work", 2),
+                ("complete_enter", 1),
+                ("call_dropped", 0),
+                ("OP_CLEANUP", 0),
+                ("complete_exit", 0),
+            ]
+        );
+
+        // Also verify an FFI async op returning a domain error HRESULT (`BLOB_NOT_FOUND`).
+        let temp = TempRoot::new("async-err-hr");
+        let provider = give(Provider {
+            root: temp.0.clone(),
+        });
+        let mut container = std::ptr::null_mut();
+        assert_eq!(
+            create_container(std::ptr::null(), provider, c"missing".as_ptr(), &mut container),
+            S_OK
+        );
+        let hooks_ffi = TestHooks::new(QueueMode::Worker);
+        let _guard = install_async_hooks(hooks_ffi.clone());
+        let mut read_block = zero_async_block(std::ptr::null(), None);
+        assert_eq!(
+            read_async(
+                std::ptr::null(),
+                container,
+                std::ptr::null(),
+                0,
+                &mut read_block,
+            ),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut read_block, true), BLOB_NOT_FOUND);
+        let mut count = 0u32;
+        assert_eq!(
+            read_result(
+                std::ptr::null(),
+                &mut read_block,
+                0,
+                std::ptr::null_mut(),
+                &mut count,
+            ),
+            BLOB_NOT_FOUND
+        );
+        assert_eq!(hooks_ffi.drops(), 1);
+        assert_eq!(hooks_ffi.strong_count(), 0);
+        close_container(std::ptr::null(), container);
+        close_provider(std::ptr::null(), provider);
+    }
+
+    #[test]
+    fn async_begin_failure_does_not_leak_arc_or_enqueue_work() {
+        // Injected begin hook failing immediately before OP_BEGIN.
+        let hooks = TestHooks::with_begin_error(E_INVALIDARG);
+        let ran = Arc::new(AtomicBool::new(false));
+        let work_drops = Arc::new(AtomicUsize::new(0));
+        let mut block = zero_async_block(std::ptr::null(), None);
+        let ran_flag = ran.clone();
+        let sentinel = DropSentinel(work_drops.clone());
+        assert_eq!(
+            run_async_with(
+                &mut block,
+                test_identity(),
+                move || {
+                    let _guard = sentinel;
+                    ran_flag.store(true, Ordering::SeqCst);
+                    Ok(vec![1])
+                },
+                AsyncSeam::Custom(hooks.clone()),
+            ),
+            E_INVALIDARG
+        );
+        assert!(!ran.load(Ordering::SeqCst));
+        assert_eq!(hooks.queued_len(), 0);
+        assert_eq!(work_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(hooks.drops(), 1);
+        assert_eq!(hooks.strong_count(), 0);
+        assert_eq!(
+            hooks.events(),
+            vec![
+                ("call_created", 1),
+                ("begin_enter", 1),
+                ("begin_exit", 1),
+                ("call_dropped", 0),
+            ]
+        );
+
+        // Real XAsyncBegin rejecting a null AsyncBlock.
+        let hooks_null = TestHooks::new(QueueMode::Deferred);
+        let ran_null = Arc::new(AtomicBool::new(false));
+        let drops_null = Arc::new(AtomicUsize::new(0));
+        let ran_null_flag = ran_null.clone();
+        let sentinel_null = DropSentinel(drops_null.clone());
+        assert_eq!(
+            run_async_with(
+                std::ptr::null_mut(),
+                test_identity(),
+                move || {
+                    let _guard = sentinel_null;
+                    ran_null_flag.store(true, Ordering::SeqCst);
+                    Ok(vec![2])
+                },
+                AsyncSeam::Custom(hooks_null.clone()),
+            ),
+            E_INVALIDARG
+        );
+        assert!(!ran_null.load(Ordering::SeqCst));
+        assert_eq!(hooks_null.queued_len(), 0);
+        assert_eq!(drops_null.load(Ordering::SeqCst), 1);
+        assert_eq!(hooks_null.drops(), 1);
+        assert_eq!(hooks_null.strong_count(), 0);
+
+        // Real XAsyncBegin rejecting a duplicate in-flight AsyncBlock.
+        let hooks_first = TestHooks::new(QueueMode::Deferred);
+        let mut busy_block = zero_async_block(std::ptr::null(), None);
+        assert_eq!(
+            run_async_with(
+                &mut busy_block,
+                test_identity(),
+                || Ok(Vec::new()),
+                AsyncSeam::Custom(hooks_first.clone()),
+            ),
+            S_OK
+        );
+        assert_eq!(hooks_first.queued_len(), 1);
+
+        let hooks_dup = TestHooks::new(QueueMode::Deferred);
+        let ran_dup = Arc::new(AtomicBool::new(false));
+        let drops_dup = Arc::new(AtomicUsize::new(0));
+        let ran_dup_flag = ran_dup.clone();
+        let sentinel_dup = DropSentinel(drops_dup.clone());
+        assert_eq!(
+            run_async_with(
+                &mut busy_block,
+                test_identity(),
+                move || {
+                    let _guard = sentinel_dup;
+                    ran_dup_flag.store(true, Ordering::SeqCst);
+                    Ok(vec![3])
+                },
+                AsyncSeam::Custom(hooks_dup.clone()),
+            ),
+            E_INVALIDARG
+        );
+        assert!(!ran_dup.load(Ordering::SeqCst));
+        assert_eq!(hooks_dup.queued_len(), 0);
+        assert_eq!(drops_dup.load(Ordering::SeqCst), 1);
+        assert_eq!(hooks_dup.drops(), 1);
+        assert_eq!(hooks_dup.strong_count(), 0);
+
+        hooks_first.pop_job().expect("first job must remain queued")();
+        assert_eq!(xasync::XAsyncGetStatus(&mut busy_block, true), S_OK);
+        assert_eq!(hooks_first.drops(), 1);
+        assert_eq!(hooks_first.strong_count(), 0);
+    }
+
+    #[test]
+    fn releasing_update_and_container_before_worker_execution_keeps_async_ops_valid() {
+        let temp = TempRoot::new("release-before-exec");
+        let provider = give(Provider {
+            root: temp.0.clone(),
+        });
+        let mut container = std::ptr::null_mut();
+        assert_eq!(
+            create_container(std::ptr::null(), provider, c"slot".as_ptr(), &mut container),
+            S_OK
+        );
+        let mut update = std::ptr::null_mut();
+        assert_eq!(
+            create_update(
+                std::ptr::null(),
+                container,
+                c"display".as_ptr(),
+                &mut update,
+            ),
+            S_OK
+        );
+        let payload = b"deferred-save-data";
+        assert_eq!(
+            write_blob(
+                std::ptr::null(),
+                update,
+                c"blob0".as_ptr(),
+                payload.as_ptr(),
+                payload.len(),
+            ),
+            S_OK
+        );
+        // SAFETY: `update` is a live handle allocated above.
+        let update_weak = unsafe { Arc::downgrade(&(*update).inner) };
+        assert_eq!(update_weak.strong_count(), 1);
+
+        let hooks_submit = TestHooks::new(QueueMode::Deferred);
+        let guard_submit = install_async_hooks(hooks_submit.clone());
+        let mut submit_block = zero_async_block(std::ptr::null(), None);
+        assert_eq!(
+            submit_async(std::ptr::null(), update, &mut submit_block),
+            S_OK
+        );
+        drop(guard_submit);
+        assert_eq!(hooks_submit.queued_len(), 1);
+        assert_eq!(update_weak.strong_count(), 2);
+
+        // Caller closes Update before the worker picks up the job.
+        close_update(std::ptr::null(), update);
+        assert_eq!(update_weak.strong_count(), 1);
+        assert!(update_weak.upgrade().is_some());
+
+        enqueue_work(hooks_submit.pop_job().expect("submit job must be queued"));
+        assert_eq!(xasync::XAsyncGetStatus(&mut submit_block, true), S_OK);
+        assert_eq!(submit_result(std::ptr::null(), &mut submit_block), S_OK);
+        assert_eq!(update_weak.strong_count(), 0);
+        assert_eq!(hooks_submit.drops(), 1);
+        assert_eq!(hooks_submit.strong_count(), 0);
+
+        let hooks_read = TestHooks::new(QueueMode::Deferred);
+        let guard_read = install_async_hooks(hooks_read.clone());
+        let mut read_block = zero_async_block(std::ptr::null(), None);
+        assert_eq!(
+            read_async(
+                std::ptr::null(),
+                container,
+                std::ptr::null(),
+                0,
+                &mut read_block,
+            ),
+            S_OK
+        );
+        drop(guard_read);
+        assert_eq!(hooks_read.queued_len(), 1);
+
+        // Caller closes Container and Provider before the worker picks up the read job.
+        close_container(std::ptr::null(), container);
+        close_provider(std::ptr::null(), provider);
+
+        enqueue_work(hooks_read.pop_job().expect("read job must be queued"));
+        assert_eq!(xasync::XAsyncGetStatus(&mut read_block, true), S_OK);
+        let mut needed = 0usize;
+        assert_eq!(
+            xasync::XAsyncGetResultSize(&mut read_block, &mut needed),
+            S_OK
+        );
+        assert!(needed > BLOB);
+        let mut buf = vec![0u8; needed];
+        let mut blob_count = 0u32;
+        assert_eq!(
+            read_result(
+                std::ptr::null(),
+                &mut read_block,
+                buf.len(),
+                buf.as_mut_ptr(),
+                &mut blob_count,
+            ),
+            S_OK
+        );
+        assert_eq!(blob_count, 1);
+        // SAFETY: `read_result` wrote 1 blob entry followed by NUL-terminated name and bytes.
+        let (blob_name, blob_bytes) = unsafe {
+            let base = buf.as_ptr();
+            let name_ptr = base.cast::<*const c_char>().read_unaligned();
+            let size = base.add(8).cast::<u32>().read_unaligned() as usize;
+            let data_ptr = base.add(16).cast::<*const u8>().read_unaligned();
+            (
+                std::ffi::CStr::from_ptr(name_ptr)
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+                std::slice::from_raw_parts(data_ptr, size),
+            )
+        };
+        assert_eq!(blob_name, "blob0");
+        assert_eq!(blob_bytes, payload);
+        assert_eq!(hooks_read.drops(), 1);
+        assert_eq!(hooks_read.strong_count(), 0);
+    }
+}
