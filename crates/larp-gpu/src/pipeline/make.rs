@@ -1561,6 +1561,7 @@ fn listed() {
             LISTED_QUEUED.load(Ordering::Acquire),
             LISTED_COUNT.load(Ordering::Relaxed),
         ) {
+            note_hold_ended();
             HOLD.store(false, Ordering::Relaxed);
             tracing::info!(
                 listed = LISTED_COUNT.load(Ordering::Relaxed),
@@ -1580,6 +1581,7 @@ fn listed() {
             LISTED_QUEUED.load(Ordering::Acquire),
             LISTED_COUNT.load(Ordering::Relaxed),
         ) {
+            note_hold_ended();
             HOLD.store(false, Ordering::Relaxed);
             tracing::info!(
                 listed = LISTED_COUNT.load(Ordering::Relaxed),
