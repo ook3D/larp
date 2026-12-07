@@ -2326,7 +2326,30 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 }
 
 /// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+const HELD_LATELY: usize = 64;
+const KEPT_LATELY: usize = 64;
+const PIPELINES_LATELY: usize = 32;
+const USES_LATELY: usize = 64;
+
+#[inline]
+fn pipeline_name_tag(name: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in name.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h | 1
+}
+
+#[inline]
+fn uses_tag(ptr: usize, wanted: u32) -> u64 {
+    let p = ptr as u64;
+    if p != 0 && (p & 0xffff_0000_0000_0007) == 0 && wanted <= 0x7_ffff {
+        ((p >> 3) << 19) | u64::from(wanted)
+    } else {
+        0
+    }
+}
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -2342,6 +2365,9 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    kept_lately: [std::sync::atomic::AtomicUsize; KEPT_LATELY],
+    pipelines_lately: [std::sync::atomic::AtomicU64; PIPELINES_LATELY],
+    uses_lately: [std::sync::atomic::AtomicU64; USES_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -6784,7 +6810,10 @@ impl Host {
                 list,
                 list7,
                 deferred: Mutex::default(),
-                held_lately: Default::default(),
+                held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
+                kept_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; KEPT_LATELY],
+                pipelines_lately: [const { std::sync::atomic::AtomicU64::new(0) }; PIPELINES_LATELY],
+                uses_lately: [const { std::sync::atomic::AtomicU64::new(0) }; USES_LATELY],
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -10767,19 +10796,32 @@ impl HostList {
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
+            for kept in &self.kept_lately {
+                kept.store(0, Ordering::Relaxed);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            for u in &self.uses_lately {
+                u.store(0, Ordering::Relaxed);
+            }
+        }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            for p in &self.pipelines_lately {
+                p.store(0, Ordering::Relaxed);
+            }
+        }
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
@@ -10815,7 +10857,15 @@ impl HostList {
     /// first ([`Named::last`]).
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+        let ptr = std::sync::Arc::as_ptr(copy) as usize;
         let legal = legal_for(copy.flags(), wanted);
+        let fast_eligible = copy.rest().is_none() && !crate::copyback::writes(legal);
+        let tag = if fast_eligible { uses_tag(ptr, wanted) } else { 0 };
+        let slot = &self.uses_lately[((ptr >> 5) ^ (ptr >> 11)) & (USES_LATELY - 1)];
+        #[cfg(not(feature = "diagnostics"))]
+        if tag != 0 && slot.load(Ordering::Relaxed) == tag {
+            return false;
+        }
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
         }
@@ -10832,7 +10882,7 @@ impl HostList {
         let class = use_class(wanted);
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            let n = named.entry(ptr).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
                 n.seen = 0;
@@ -10840,6 +10890,7 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            slot.store(tag, Ordering::Relaxed);
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
@@ -11253,10 +11304,16 @@ impl HostList {
 
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
+        let tag = pipeline_name_tag(name);
+        let slot = &self.pipelines_lately[((tag >> 1) as usize) & (PIPELINES_LATELY - 1)];
+        if slot.load(Ordering::Relaxed) == tag {
+            return;
+        }
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
         }
+        slot.store(tag, Ordering::Relaxed);
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -11904,7 +11961,7 @@ impl HostList {
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
         // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        let lately = &self.held_lately[((copy >> 6) ^ (copy >> 12)) & (HELD_LATELY - 1)];
         let first = if lately.load(Ordering::Relaxed) == copy {
             false
         } else {
@@ -11935,14 +11992,23 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
+        let raw = object.as_raw() as usize;
+        if raw == 0 {
+            return;
+        }
+        let slot = &self.kept_lately[((raw >> 5) ^ (raw >> 11)) & (KEPT_LATELY - 1)];
+        if slot.load(Ordering::Relaxed) == raw {
+            return;
+        }
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
+        if deferred.kept_ids.insert(raw)
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
         }
+        slot.store(raw, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -15568,3 +15634,33 @@ mod lazy_touch_and_submit_tests {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+#[cfg(test)]
+mod lately_filter_tests {
+    use super::*;
+
+    #[test]
+    fn uses_tag_rejects_unencodable_and_distinguishes_ptrs_and_states() {
+        assert_eq!(uses_tag(0, 0x1), 0);
+        assert_eq!(uses_tag(0x1004, 0x1), 0);
+        assert_eq!(uses_tag(0xffff_8000_0000_1000usize, 0x1), 0);
+        assert_eq!(uses_tag(0x0000_1234_5678_9000usize, 0x8_0000), 0);
+
+        let a = uses_tag(0x0000_1234_5678_9000usize, 0x80);
+        let b = uses_tag(0x0000_1234_5678_9000usize, 0x40);
+        let c = uses_tag(0x0000_1234_5678_9008usize, 0x80);
+        assert_ne!(a, 0);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn pipeline_name_tag_is_nonzero_and_distinguishes_names() {
+        let t1 = pipeline_name_tag("pso_gbuffer_main");
+        let t2 = pipeline_name_tag("pso_shadow_main");
+        assert_ne!(t1, 0);
+        assert_ne!(t2, 0);
+        assert_ne!(t1, t2);
+        assert_eq!(t1, pipeline_name_tag("pso_gbuffer_main"));
+    }
+}
