@@ -964,6 +964,7 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
 
 /// Maps `s` at `at`.
 fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
+    let new_top = s.top;
     let new = bottom(&s);
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
@@ -971,13 +972,20 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     if new != old.as_ref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
+    if new_top || old.as_ref().is_some_and(|o| o.top) {
+        bump_heap_epoch();
+    }
 }
 
 /// Takes the structure mapped at `at` out.
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
-    if old.as_ref().is_some_and(|s| !s.top) {
-        BOTTOMS.fetch_add(1, Ordering::Relaxed);
+    if let Some(ref s) = old {
+        if s.top {
+            bump_heap_epoch();
+        } else {
+            BOTTOMS.fetch_add(1, Ordering::Relaxed);
+        }
     }
     old
 }
@@ -1158,7 +1166,17 @@ fn end_at(at: u64) {
 /// its range of a [`Slab`], live on while a top level or a list holds them.
 fn ended(at: u64, gone: Option<Structure>) {
     // The heap slots that show it keep it until the title writes them again.
-    if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
+    let old = {
+        let mut s = heap_slots();
+        s.as_mut().and_then(|s| {
+            let removed = s.built.remove(&at);
+            if removed.is_some() {
+                s.publish_state();
+            }
+            removed
+        })
+    };
+    if let Some(old) = old {
         crate::host::retire(old);
     }
     #[cfg(feature = "diagnostics")]
@@ -1240,12 +1258,16 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         if let Some(holds) = &s.holds {
             keep_holds(list, holds);
         }
-        if let Some(r) = &s.ranges {
+        if let Some(r) = &s.ranges
+            && list.first(Arc::as_ptr(r) as usize)
+        {
             list.hold(Box::new(r.clone()));
         }
         let array = match &s.range {
             Some(r) => {
-                list.hold(Box::new(r.clone()));
+                if list.first(Arc::as_ptr(r) as usize) {
+                    list.hold(Box::new(r.clone()));
+                }
                 pool + r.at
             }
             None => pool,
@@ -1713,13 +1735,63 @@ struct Slots {
     built: HashMap<u64, Shown>,
 }
 
+impl Slots {
+    /// Atomically publishes `(has_shown, has_unmade)` and advances the
+    /// [`HEAP_STATE`] epoch so [`heap_structures`] can skip locking on
+    /// repeated dispatches within the same `HostList`.
+    fn publish_state(&self) {
+        let mut has_shown = false;
+        let mut has_unmade = false;
+        for (_, now) in self.by_handle.values() {
+            if now.is_some() {
+                has_shown = true;
+            } else {
+                has_unmade = true;
+            }
+            if has_shown && has_unmade {
+                break;
+            }
+        }
+        let flags = u64::from(has_shown) | (u64::from(has_unmade) << 1);
+        let _ = HEAP_STATE.fetch_update(Ordering::Release, Ordering::Relaxed, |prev| {
+            Some((((prev >> 2).wrapping_add(1)) << 2) | flags)
+        });
+    }
+}
+
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Slots {}
 
-static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
+static HEAP_SLOTS: std::sync::RwLock<Option<Slots>> = std::sync::RwLock::new(None);
 
-fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
-    HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
+/// Packed `(epoch << 2) | (has_unmade << 1) | has_shown` for lock-free
+/// per-`HostList` deduplication in [`heap_structures`].
+static HEAP_STATE: AtomicU64 = AtomicU64::new(1 << 2);
+
+/// Advances the [`HEAP_STATE`] epoch while preserving the `has_shown` and
+/// `has_unmade` flag bits.
+#[inline]
+fn bump_heap_epoch() {
+    HEAP_STATE.fetch_add(1 << 2, Ordering::Release);
+}
+
+/// Synthetic `HostList::first` key for [`heap_structures`] epoch caching.
+/// Bit 63 is never set on Windows x64 user-mode heap pointers, keeping epoch
+/// keys disjoint from `Arc::as_ptr` keys in `HostList::kept_ids`.
+const HEAP_EPOCH_TAG: usize = 1usize << (usize::BITS - 1);
+
+#[inline]
+fn heap_epoch_key(epoch: u64) -> usize {
+    HEAP_EPOCH_TAG | ((epoch as usize) & !HEAP_EPOCH_TAG)
+}
+
+fn heap_slots() -> std::sync::RwLockWriteGuard<'static, Option<Slots>> {
+    HEAP_SLOTS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+fn heap_slots_read() -> std::sync::RwLockReadGuard<'static, Option<Slots>> {
+    HEAP_SLOTS.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Counts: remakes retired (at a build's submission), remakes run (when it finished), slots made
@@ -1750,6 +1822,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     let Some(shown) = shown else {
         H[H_UNREADY].fetch_add(1, Ordering::Relaxed);
         s.by_handle.insert(handle, (title, None));
+        s.publish_state();
         return None;
     };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1769,6 +1842,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
         crate::host::retire(old);
     }
+    s.publish_state();
     Some(resource)
 }
 
@@ -1803,6 +1877,7 @@ fn shown_built(
                     crate::host::retire(old);
                 }
             }
+            s.publish_state();
             return;
         }
     }
@@ -1830,6 +1905,7 @@ impl Drop for Remake {
             if let Some(old) = s.built.insert(self.dest, shown) {
                 crate::host::retire(old);
             }
+            s.publish_state();
             s.by_handle
                 .iter()
                 .filter(|(_, (title, now))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
@@ -1848,6 +1924,7 @@ impl Drop for Remake {
                         crate::host::retire(old);
                     }
                 }
+                s.publish_state();
             }
         }
         for handle in now {
@@ -1867,68 +1944,116 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         return false;
     }
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
-    // A slot the title wrote with another view since is let go of here.
-    let entries: Vec<(u64, u64)> = heap_slots()
-        .as_ref()
-        .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
-        .unwrap_or_default();
-    let stale: Vec<u64> = entries
-        .iter()
-        .filter(|&&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
-        .map(|&(h, _)| h)
-        .collect();
-    let unmade: Vec<u64> = {
-        let mut s = heap_slots();
-        let s = s.get_or_insert_with(Slots::default);
-        for h in &stale {
-            if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                crate::host::retire(old);
-            }
-        }
-        s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
-    };
-    for handle in unmade {
-        crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+    // Fast path: at least one slot is shown (bit 0 == 1), none are unmade
+    // (bit 1 == 0), and this HostList already recorded keeps for this epoch.
+    let state = HEAP_STATE.load(Ordering::Acquire);
+    if state & 0b11 == 0b01 && !list.first(heap_epoch_key(state >> 2)) {
+        return true;
     }
-    let mut titles: Vec<u64> = Vec::new();
-    let mut shown = 0usize;
-    if let Some(s) = heap_slots().as_ref() {
-        for (title, now) in s.by_handle.values() {
-            if let Some(now) = now {
-                shown += 1;
-                list.keep(&now.resource);
-                keep_span(list, &now.span);
-                if let Some(holds) = &now.holds {
-                    keep_holds(list, holds);
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<(u64, u64)>, Vec<u64>, Vec<u64>, Vec<u64>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
+    }
+    SCRATCH.with(|cell| {
+        let (entries, stale, unmade, titles) = &mut *cell.borrow_mut();
+        entries.clear();
+        stale.clear();
+        unmade.clear();
+        titles.clear();
+
+        let mut shown = 0usize;
+        let mut has_unmade = false;
+        if let Some(s) = heap_slots_read().as_ref() {
+            for (&h, (title, now)) in &s.by_handle {
+                entries.push((h, *title));
+                if let Some(now) = now {
+                    shown += 1;
+                    list.keep(&now.resource);
+                    keep_span(list, &now.span);
+                    if let Some(holds) = &now.holds {
+                        keep_holds(list, holds);
+                    }
+                } else {
+                    has_unmade = true;
                 }
-            }
-            if !titles.contains(title) {
-                titles.push(*title);
-            }
-        }
-    }
-    if let Some(m) = map_read().as_ref() {
-        for title in &titles {
-            if let Some(s) = m.get(title).filter(|s| s.top) {
-                list.keep(&s.resource);
-                keep_span(list, &s.span);
-                if let Some(holds) = &s.holds {
-                    keep_holds(list, holds);
+                if !titles.contains(title) {
+                    titles.push(*title);
                 }
             }
         }
-    }
-    if shown == 0 {
-        H[H_NONE_SHOWN].fetch_add(1, Ordering::Relaxed);
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            tracing::warn!(
-                hash,
-                "host ray tracing: a program that picks structures from the view heap is dispatched while no heap slot \
-                 shows a structure: a slot its records name holds no structure view of the layer's"
-            );
-        });
-    }
+
+        // A slot the title wrote with another view since is let go of here.
+        for &(h, t) in entries.iter() {
+            if crate::descriptor::structure_view_at(h) != Some(t) {
+                stale.push(h);
+            }
+        }
+
+        if !stale.is_empty() || has_unmade {
+            {
+                let mut guard = heap_slots();
+                let s = guard.get_or_insert_with(Slots::default);
+                for h in stale.iter() {
+                    if let Some((_, Some(old))) = s.by_handle.remove(h) {
+                        crate::host::retire(old);
+                    }
+                }
+                if !stale.is_empty() {
+                    s.publish_state();
+                }
+                if has_unmade {
+                    unmade.extend(s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h));
+                }
+            }
+            for &handle in unmade.iter() {
+                crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+            }
+            // Re-read after pruning stale slots or remaking unmade ones so `shown`
+            // and `titles` reflect the exact live set.
+            shown = 0;
+            titles.clear();
+            if let Some(s) = heap_slots_read().as_ref() {
+                for (title, now) in s.by_handle.values() {
+                    if let Some(now) = now {
+                        shown += 1;
+                        list.keep(&now.resource);
+                        keep_span(list, &now.span);
+                        if let Some(holds) = &now.holds {
+                            keep_holds(list, holds);
+                        }
+                    }
+                    if !titles.contains(title) {
+                        titles.push(*title);
+                    }
+                }
+            }
+        }
+
+        if !titles.is_empty()
+            && let Some(m) = map_read().as_ref()
+        {
+            for title in titles.iter() {
+                if let Some(s) = m.get(title).filter(|s| s.top) {
+                    list.keep(&s.resource);
+                    keep_span(list, &s.span);
+                    if let Some(holds) = &s.holds {
+                        keep_holds(list, holds);
+                    }
+                }
+            }
+        }
+        if shown == 0 {
+            H[H_NONE_SHOWN].fetch_add(1, Ordering::Relaxed);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    hash,
+                    "host ray tracing: a program that picks structures from the view heap is dispatched while no heap \
+                     slot shows a structure: a slot its records name holds no structure view of the layer's"
+                );
+            });
+        }
+    });
     true
 }
 
@@ -1937,7 +2062,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
 fn heap_counts() -> [u64; 7] {
     let (mut host, mut empty) = (0u64, 0u64);
     let empty_gpu = made().map(|r| r.empty_gpu);
-    if let Some(s) = heap_slots().as_ref() {
+    if let Some(s) = heap_slots_read().as_ref() {
         for (_, now) in s.by_handle.values() {
             match now {
                 Some(n) if Some(n.gpu) == empty_gpu => empty += 1,
@@ -2075,9 +2200,12 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     let count = u64::from(count.min(4096));
     // Every description's scratch address (+0x28): each build's range ends where the next of
-    // the call begins.
+    // the call begins. Sort a copy once so each lookup is O(log N) instead of O(N).
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
-    let mut jobs = Vec::new();
+    let mut sorted_scratches = scratches.clone();
+    sorted_scratches.sort_unstable();
+    sorted_scratches.dedup();
+    let mut jobs = Vec::with_capacity(count as usize);
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
@@ -2099,7 +2227,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let Some((block, span)) = placed(dest, need, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
+            let Some(scratch) = title_scratch(dest, scratches[i as usize], &sorted_scratches) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
             job.scratch = Some(scratch);
@@ -2109,18 +2237,25 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     record(list, jobs, false);
 }
 
+/// Smallest address strictly greater than `at` in a sorted slice of scratch addresses.
+#[inline]
+fn next_scratch(at: u64, sorted: &[u64]) -> Option<u64> {
+    let idx = sorted.partition_point(|&s| s <= at);
+    sorted.get(idx).copied()
+}
+
 /// The scratch the title gave the build of the structure at `dest`: its address `at` in the
 /// title's scratch buffer (`rt_BuildBvhBatch_dup` hands each build of a batch the next range
 /// of it, on 256 bytes, of the size its prebuild returned, the host's), as the host address
-/// of the buffer's copy, and the bytes to the next build's range in the same call (`all`, the
-/// call's scratch addresses) or to the buffer's end. The title's buffer is memory the card
+/// of the buffer's copy, and the bytes to the next build's range in the same call (`sorted`, the
+/// sorted unique scratch addresses of the call) or to the buffer's end. The title's buffer is memory the card
 /// owns (`gbuf_new_rw_transient`: the alias pool or the write-combined heap), whose copy is a
 /// buffer in the card's memory with unordered access that nothing copies in or out
 /// (`crate::shadow`, `owned_copy`), kept by the list it is used on; between batches that
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted (the record at `dest` ends), when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+fn title_scratch(dest: u64, at: u64, sorted: &[u64]) -> Option<(u64, u64)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
@@ -2140,7 +2275,7 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
         return refuse(C_SCRATCH_NOT_OWNED);
     };
     let left = copy.left(at);
-    let range = all.iter().filter(|&&s| s > at).min().map_or(left, |&next| (next - at).min(left));
+    let range = next_scratch(at, sorted).map_or(left, |next| (next - at).min(left));
     let gpu = copy.gpu(at);
     // D3D12 wants a build's scratch on 256 bytes; the title's are (its cursor steps by 256 from
     // its buffer's start), so the host's are when the copy begins where the title's buffer does.
@@ -2156,10 +2291,19 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
 /// then the info type). Asks of another type are counted and not answered (the first of each
 /// type said once).
 fn post_asks(d: u64) -> Vec<u64> {
-    let (Some(n), Some(at)) = (read::<u32>(d + 0x30), read::<u64>(d + 0x38)) else { return Vec::new() };
+    let Some(head) = read::<[u32; 4]>(d + 0x30) else { return Vec::new() };
+    let n = head[0];
+    if n == 0 {
+        return Vec::new();
+    }
+    let at = u64_at(&head, 2);
+    if at == 0 {
+        return Vec::new();
+    }
     let mut asks = Vec::new();
     for p in 0..u64::from(n.min(16)) {
-        let (Some(dest), Some(kind)) = (read::<u64>(at + p * 16), read::<u32>(at + p * 16 + 8)) else { continue };
+        let Some(entry) = read::<[u32; 4]>(at + p * 16) else { continue };
+        let (dest, kind) = (u64_at(&entry, 0), entry[2]);
         if dest == 0 {
             continue;
         }
@@ -2447,6 +2591,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         COPIES.with(|c| c.borrow_mut().push((copy, at, len)));
         return Some(job);
     }
+    let n = count.min(MOST_GEOMETRIES) as usize;
+    job.geometries.reserve(n);
     let mut copies = Vec::new();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
         match geometry(at + i * 56, &mut copies) {
@@ -2480,20 +2626,29 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
     let stand_in = ready.empty_gpu;
-    let mut geometries = job.geometries.clone();
-    for g in job.transforms.iter().map(|t| t.0) {
-        geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
+    for &(g, _, _) in &job.transforms {
+        job.geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
     }
-    for g in job.decodes.iter().map(|d| d.0) {
-        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
+    for &(g, _, _, _) in &job.decodes {
+        job.geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
     }
-    for g in job.positions.iter().map(|p| p.0) {
-        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
+    for &(g, _, _, _) in &job.positions {
+        job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &job.geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    // Restore placeholder addresses back to 0 (their initial value from `geometry`).
+    for &(g, _, _) in &job.transforms {
+        job.geometries[g].Anonymous.Triangles.Transform3x4 = 0;
+    }
+    for &(g, _, _, _) in &job.decodes {
+        job.geometries[g].Anonymous.Triangles.IndexBuffer = 0;
+    }
+    for &(g, _, _, _) in &job.positions {
+        job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = 0;
+    }
 }
 
 thread_local! {
@@ -2546,16 +2701,23 @@ struct Header {
     descs: u64,
 }
 
-fn header(at: u64) -> Result<Header, Refusal> {
-    let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
-        (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
-    else {
-        return Err(Refusal::Unreadable);
-    };
+#[inline]
+fn u64_at(words: &[u32], i: usize) -> u64 {
+    u64::from(words[i]) | (u64::from(words[i + 1]) << 32)
+}
+
+fn parse_header_words(words: &[u32; 6]) -> Result<Header, Refusal> {
+    let (kind, flags, count, layout, descs) =
+        (words[0], words[1], words[2], words[3], u64_at(words, 4));
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
     Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+}
+
+fn header(at: u64) -> Result<Header, Refusal> {
+    let words = read::<[u32; 6]>(at).ok_or(Refusal::Unreadable)?;
+    parse_header_words(&words)
 }
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
@@ -2586,18 +2748,16 @@ struct Described {
 /// null and at nothing behind it: each address the build will have (a transform where the
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
-fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
-    let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
-    let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
-    if r(g)? != 0 {
+fn parse_describe_words(words: &[u32; 14], stand_in: u64) -> Result<Described, Refusal> {
+    if words[0] != 0 {
         return Err(Refusal::Procedural);
     }
-    let flags = r(g + 4)?;
-    let transform = r64(g + 8)?;
-    let (index_format, vertex_format) = (r(g + 16)?, r(g + 20)?);
-    let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
-    let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
-    let stride_word = r64(g + 48)?;
+    let flags = words[1];
+    let transform = u64_at(words, 2);
+    let (index_format, vertex_format) = (words[4], words[5]);
+    let (indices, vertices) = (words[6], words[7]);
+    let (ib, vb) = (u64_at(words, 8), u64_at(words, 10));
+    let stride_word = u64_at(words, 12);
     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
     // index buffer's triangles.
     let stride = stride_word & 0x7FFF;
@@ -2635,6 +2795,11 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
         },
     };
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
+}
+
+fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
+    let words = read::<[u32; 14]>(g).ok_or(Refusal::Unreadable)?;
+    parse_describe_words(&words, stand_in)
 }
 
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
@@ -2689,7 +2854,11 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     }
     let stand_in = ready.empty_gpu;
     let sized = header(inputs).and_then(|h| {
-        let mut geometries = Vec::new();
+        let mut geometries = if !h.top {
+            Vec::with_capacity(h.count.min(MOST_GEOMETRIES) as usize)
+        } else {
+            Vec::new()
+        };
         if !h.top {
             for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
                 geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
@@ -5119,5 +5288,133 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn coalesced_header_and_describe_match_field_layout() {
+        use super::{Refusal, parse_describe_words, parse_header_words};
+
+        let mut hw = [0u32; 6];
+        hw[0] = 1; // bottom level
+        hw[1] = 0x1234_0015; // flags masked to 0x3F -> 0x15
+        hw[2] = 7;
+        hw[3] = 0; // array layout
+        hw[4] = 0xDEAD_BEEF;
+        hw[5] = 0x0000_0042;
+        let h = parse_header_words(&hw).expect("valid bottom-level header");
+        assert!(!h.top);
+        assert_eq!(h.flags, 0x15);
+        assert_eq!(h.count, 7);
+        assert_eq!(h.descs, 0x0000_0042_DEAD_BEEF);
+
+        hw[3] = 1; // non-array layout refused when count > 0
+        assert!(matches!(parse_header_words(&hw), Err(Refusal::Layout)));
+
+        // 56-byte triangle geometry desc (format 16 quantised positions + format 53 packed indices + corner swap).
+        let mut gw = [0u32; 14];
+        gw[0] = 0; // triangles
+        gw[1] = 0xFF; // flags masked to & 3 -> 3
+        gw[2] = 0x1111_2222; // transform lo
+        gw[3] = 0x0000_0001; // transform hi
+        gw[4] = 53; // packed index format
+        gw[5] = 16; // quantised position vertex format
+        gw[6] = 11; // 11 indices -> 9 (3 triangles)
+        gw[7] = 64; // vertices
+        gw[8] = 0x3333_4444; // ib lo
+        gw[9] = 0x0000_0002; // ib hi
+        gw[10] = 0x5555_6666; // vb lo
+        gw[11] = 0x0000_0003; // vb hi
+        gw[12] = 0x8008; // stride 8 + corner swap bit 15
+        gw[13] = 0;
+        let d = parse_describe_words(&gw, 0x9000).expect("valid geometry desc");
+        assert_eq!(d.transform, 0x0000_0001_1111_2222);
+        assert_eq!(d.ib, 0x0000_0002_3333_4444);
+        assert_eq!(d.vb, 0x0000_0003_5555_6666);
+        assert_eq!(d.stride, 8);
+        assert!(d.swap);
+        // SAFETY: triangles geometry built above.
+        let tri = unsafe { d.desc.Anonymous.Triangles };
+        assert_eq!(tri.Transform3x4, 0x9000);
+        assert_eq!(tri.IndexBuffer, 0x9000);
+        assert_eq!(tri.VertexBuffer.StartAddress, 0x9000);
+        assert_eq!(tri.VertexBuffer.StrideInBytes, 12);
+        assert_eq!(tri.IndexCount, 9);
+
+        gw[0] = 1; // procedural refused
+        assert!(matches!(parse_describe_words(&gw, 0x9000), Err(Refusal::Procedural)));
+    }
+
+    #[test]
+    fn next_scratch_matches_linear_min_scan() {
+        use super::next_scratch;
+
+        let raw = [0u64, 0x4000, 0x1000, 0x4000, 0x2000, 0x8000, 0x1000, 0x3000];
+        let mut sorted = raw.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+
+        for &q in &[0u64, 0x0500, 0x1000, 0x1500, 0x2000, 0x3000, 0x4000, 0x7FFF, 0x8000, 0x9000] {
+            let expected = raw.iter().copied().filter(|&s| s > q).min();
+            assert_eq!(next_scratch(q, &sorted), expected, "query {q:#x}");
+        }
+    }
+
+    #[test]
+    fn heap_epoch_key_is_disjoint_from_usermode_pointers() {
+        use super::{HEAP_EPOCH_TAG, heap_epoch_key};
+
+        let sample = Box::new(42u64);
+        let ptr = (&*sample as *const u64) as usize;
+        assert_eq!(ptr & HEAP_EPOCH_TAG, 0);
+        for epoch in [0u64, 1, 2, 0xFFFF_FFFF, u64::MAX] {
+            let key = heap_epoch_key(epoch);
+            assert_ne!(key & HEAP_EPOCH_TAG, 0);
+            assert_ne!(key, ptr);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_next_scratch_batch() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        use super::next_scratch;
+
+        const N: usize = 2048;
+        const RUNS: usize = 200;
+        let scratches: Vec<u64> = (0..N as u64).map(|i| 0x1_0000_0000 + ((i * 37) % N as u64) * 0x1000).collect();
+
+        let t0 = Instant::now();
+        let mut sum_old = 0u64;
+        for _ in 0..RUNS {
+            for &at in &scratches {
+                if let Some(next) = scratches.iter().filter(|&&s| s > at).min().copied() {
+                    sum_old = sum_old.wrapping_add(next - at);
+                }
+            }
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        black_box(sum_old);
+
+        let t0 = Instant::now();
+        let mut sum_new = 0u64;
+        for _ in 0..RUNS {
+            let mut sorted = scratches.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            for &at in &scratches {
+                if let Some(next) = next_scratch(at, &sorted) {
+                    sum_new = sum_new.wrapping_add(next - at);
+                }
+            }
+        }
+        let new_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        black_box(sum_new);
+        assert_eq!(sum_old, sum_new);
+
+        eprintln!(
+            "title_scratch next lookup ({RUNS} batches x {N} builds): linear O(N^2) {old_ms:.2} ms -> sort+bsearch O(N log N) {new_ms:.2} ms ({:.1}x)",
+            old_ms / new_ms.max(0.001)
+        );
     }
 }
