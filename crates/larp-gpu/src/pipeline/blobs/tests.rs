@@ -836,7 +836,7 @@ fn warm_manifest_and_disk_index_coordinate_without_scope_leak() {
 fn store_gates_disk_index_behind_non_wine_and_preserves_unindexed_fallback() {
     let scratch = Scratch::new();
     let driver = Driver::default();
-    let valid_dir = Store::open_with_index(&scratch.0, Scope::NativeWindows(Some(A)), CAP, false)
+    let valid_dir = Store::open_with_index(&scratch.0, Scope::NativeWindows(Some(A), None), CAP, false)
         .entries
         .unwrap();
     let bad_tag_key = "110123456789abcdef0123456789abcd";
@@ -845,14 +845,14 @@ fn store_gates_disk_index_behind_non_wine_and_preserves_unindexed_fallback() {
     bad_tag[..8].copy_from_slice(b"BADBLOB1");
     write_raw(&valid_dir, bad_tag_key, &bad_tag);
 
-    assert!(disk_index_enabled(false, &Scope::NativeWindows(Some(A))));
-    assert!(!disk_index_enabled(true, &Scope::NativeWindows(Some(A))));
-    assert!(!disk_index_enabled(false, &Scope::NativeWindows(None)));
+    assert!(disk_index_enabled(false, &Scope::NativeWindows(Some(A), None)));
+    assert!(!disk_index_enabled(true, &Scope::NativeWindows(Some(A), None)));
+    assert!(!disk_index_enabled(false, &Scope::NativeWindows(None, None)));
     assert!(!disk_index_enabled(true, &Scope::Wine { pix: false, vkd3d: None }));
     assert!(!disk_index_enabled(false, &Scope::Wine { pix: false, vkd3d: None }));
 
     // Enabled index path: scans directory into DiskIndex.
-    let indexed = Store::open_with_index(&scratch.0, Scope::NativeWindows(Some(A)), CAP, true);
+    let indexed = Store::open_with_index(&scratch.0, Scope::NativeWindows(Some(A), None), CAP, true);
     assert!(indexed.index.is_some());
     assert!(indexed.on_disk(PSO));
     assert!(!indexed.on_disk(bad_tag_key));
@@ -863,7 +863,7 @@ fn store_gates_disk_index_behind_non_wine_and_preserves_unindexed_fallback() {
 
     // Wine-disabled index path: keeps index = None without scanning, while
     // preserving header-validated on_disk() and read/repair behavior.
-    let unindexed = Store::open_with_index(&scratch.0, Scope::NativeWindows(Some(A)), CAP, false);
+    let unindexed = Store::open_with_index(&scratch.0, Scope::NativeWindows(Some(A), None), CAP, false);
     assert!(unindexed.index.is_none());
     assert_eq!(unindexed.entries.as_deref(), Some(valid_dir.as_path()));
     assert!(unindexed.on_disk(PSO));
@@ -881,7 +881,7 @@ fn store_gates_disk_index_behind_non_wine_and_preserves_unindexed_fallback() {
     assert!(wine_store.on_disk(PSO));
 
     // Incomplete native Windows identity (PR #376) never scans or exposes disk entries.
-    let memory_only = Store::open_with_index(&scratch.0, Scope::NativeWindows(None), CAP, true);
+    let memory_only = Store::open_with_index(&scratch.0, Scope::NativeWindows(None, None), CAP, true);
     assert!(memory_only.entries.is_none());
     assert!(memory_only.index.is_none());
 }

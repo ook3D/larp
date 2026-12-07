@@ -12,6 +12,10 @@ use std::path::{Path, PathBuf};
 /// the translator's.
 const DATA_ENTRIES: &str = "// The entries of ";
 
+/// Test modules behind `#[cfg(test)]`, which the translator's identity
+/// leaves out (`identity_tests.rs` `TEST_ONLY` checks their declarations).
+const TEST_ONLY: [&str; 2] = ["emit/buffer_tests.rs", "identity_tests.rs"];
+
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -39,8 +43,10 @@ fn sources_holds_every_source_but_the_data_entries_once() {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        let listed = sources.iter().any(|s| *s == text);
-        if text.starts_with(DATA_ENTRIES) {
+        let listed = sources.iter().any(|(_, s)| *s == text);
+        if TEST_ONLY.contains(&name.as_str()) {
+            assert!(!listed, "{name}: a test module is not among the translator's sources");
+        } else if text.starts_with(DATA_ENTRIES) {
             assert!(
                 name.starts_with("emit/by_hash/") || name == "emit/sites/table.rs",
                 "{name}: data entries outside `emit/by_hash/` and `emit/sites/table.rs`"

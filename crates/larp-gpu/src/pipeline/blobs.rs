@@ -304,7 +304,7 @@ fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &
 /// native Windows when a scoped directory is used, and disabled under
 /// Wine/Proton (`on_wine`) so Wine keeps `index: None` without scanning.
 fn disk_index_enabled(on_wine: bool, scope: &Scope<'_>) -> bool {
-    !on_wine && matches!(scope, Scope::NativeWindows(Some(_)))
+    !on_wine && matches!(scope, Scope::NativeWindows(Some(_), _))
 }
 
 impl Store {
